@@ -24,6 +24,15 @@ interface PosDao {
   @Insert(onConflict = OnConflictStrategy.REPLACE)
   suspend fun upsertMenus(menus: List<MenuEntity>)
 
+  @Query("UPDATE menus SET price = :price, costPrice = :costPrice, stock = :stock, available = :available WHERE id = :id")
+  suspend fun updateMenuDetails(
+    id: String,
+    price: Long,
+    costPrice: Long,
+    stock: Int?,
+    available: Boolean,
+  )
+
   @Query("DELETE FROM menus WHERE id = :id")
   suspend fun deleteMenuById(id: String)
 

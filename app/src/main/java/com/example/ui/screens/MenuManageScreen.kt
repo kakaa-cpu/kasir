@@ -14,8 +14,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Backup
@@ -38,6 +40,7 @@ import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -69,9 +72,7 @@ fun MenuManageScreen(
   state: PosUiState,
   onManageFilterChange: (String) -> Unit,
   onAddNewMenu: (name: String, category: String, price: String, cost: String, stock: String) -> Unit,
-  onUpdateMenuPrice: (String, String) -> Unit,
-  onUpdateMenuCost: (String, String) -> Unit,
-  onUpdateMenuStock: (String, String) -> Unit,
+  onUpdateMenuDetails: (id: String, price: String, cost: String, stock: String, available: Boolean) -> Unit,
   onToggleAvailable: (String) -> Unit,
   onDeleteMenu: (String) -> Unit,
   onOpenSheetConfig: () -> Unit,
@@ -103,10 +104,8 @@ fun MenuManageScreen(
   editingMenu?.let { menu ->
     EditMenuValuesDialog(
       menu = menu,
-      onSave = { price, cost, stock ->
-        onUpdateMenuPrice(menu.id, price)
-        onUpdateMenuCost(menu.id, cost)
-        onUpdateMenuStock(menu.id, stock)
+      onSave = { price, cost, stock, available ->
+        onUpdateMenuDetails(menu.id, price, cost, stock, available)
         editingMenu = null
       },
       onDismiss = { editingMenu = null },
@@ -508,7 +507,9 @@ private fun ManageMenuRow(
           onClick = onEditClick,
           shape = RoundedCornerShape(8.dp),
           color = MaterialTheme.colorScheme.surfaceVariant,
-          modifier = Modifier.weight(1f),
+          modifier = Modifier
+            .weight(1f)
+            .heightIn(min = 48.dp),
         ) {
           Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
             Text("Jual", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -519,7 +520,9 @@ private fun ManageMenuRow(
           onClick = onEditClick,
           shape = RoundedCornerShape(8.dp),
           color = MaterialTheme.colorScheme.surfaceVariant,
-          modifier = Modifier.weight(1f),
+          modifier = Modifier
+            .weight(1f)
+            .heightIn(min = 48.dp),
         ) {
           Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
             Text("Modal", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -530,7 +533,9 @@ private fun ManageMenuRow(
           onClick = onEditClick,
           shape = RoundedCornerShape(8.dp),
           color = MaterialTheme.colorScheme.surfaceVariant,
-          modifier = Modifier.weight(0.75f),
+          modifier = Modifier
+            .weight(0.75f)
+            .heightIn(min = 48.dp),
         ) {
           Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
             Text("Stok", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -559,47 +564,102 @@ private fun ManageMenuRow(
 @Composable
 private fun EditMenuValuesDialog(
   menu: MenuItem,
-  onSave: (price: String, cost: String, stock: String) -> Unit,
+  onSave: (price: String, cost: String, stock: String, available: Boolean) -> Unit,
   onDismiss: () -> Unit,
 ) {
   var price by remember(menu.id) { mutableStateOf(menu.price.toString()) }
   var cost by remember(menu.id) { mutableStateOf(menu.costPrice.toString()) }
   var stock by remember(menu.id) { mutableStateOf(menu.stock?.toString() ?: "") }
+  var available by remember(menu.id) { mutableStateOf(menu.available) }
+  var priceError by remember(menu.id) { mutableStateOf(false) }
 
   AlertDialog(
     onDismissRequest = onDismiss,
     title = { Text("Ubah ${menu.name}") },
     text = {
-      Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+      Column(
+        modifier = Modifier.verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
         OutlinedTextField(
           value = price,
-          onValueChange = { price = it.filter { ch -> ch.isDigit() } },
+          onValueChange = {
+            price = it.filter { ch -> ch.isDigit() }
+            priceError = false
+          },
           label = { Text("Harga Jual (Rp)") },
+          isError = priceError,
+          supportingText = if (priceError) {
+            { Text("Harga jual wajib diisi (minimal 0).") }
+          } else null,
           keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
           singleLine = true,
-          modifier = Modifier.fillMaxWidth(),
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("edit_menu_price_input"),
         )
         OutlinedTextField(
           value = cost,
           onValueChange = { cost = it.filter { ch -> ch.isDigit() } },
           label = { Text("Harga Modal (Rp)") },
+          placeholder = { Text("0") },
           keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
           singleLine = true,
-          modifier = Modifier.fillMaxWidth(),
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("edit_menu_cost_input"),
         )
         OutlinedTextField(
           value = stock,
-          onValueChange = { stock = it.filter { ch -> ch.isDigit() } },
+          onValueChange = { raw ->
+            val filtered = raw.filter { ch -> ch.isDigit() }
+            stock = filtered
+            val parsed = filtered.toIntOrNull()
+            available = if (parsed != null) parsed > 0 else true
+          },
           label = { Text("Stok (kosongkan = tak terbatas)") },
           placeholder = { Text("∞") },
           keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
           singleLine = true,
-          modifier = Modifier.fillMaxWidth(),
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("edit_menu_stock_input"),
         )
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          Column(modifier = Modifier.weight(1f)) {
+            Text(
+              text = if (available) "Status: Tersedia" else "Status: Habis",
+              style = MaterialTheme.typography.titleSmall,
+              fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+              text = "Nonaktifkan jika menu sedang kosong",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+          Switch(
+            checked = available,
+            onCheckedChange = { available = it },
+          )
+        }
       }
     },
     confirmButton = {
-      Button(onClick = { onSave(price, cost, stock) }) {
+      Button(
+        onClick = {
+          if (price.isBlank() || price.toLongOrNull() == null) {
+            priceError = true
+          } else {
+            onSave(price, cost, stock, available)
+          }
+        },
+        modifier = Modifier.testTag("save_edit_menu_button"),
+      ) {
         Text("Simpan")
       }
     },

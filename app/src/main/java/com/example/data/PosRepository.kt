@@ -41,6 +41,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 sealed interface SyncActionOutcome {
   data class Success(val message: String) : SyncActionOutcome
@@ -60,6 +61,8 @@ class PosRepository(context: Context) {
   private val appsScriptClient = AppsScriptSyncClient(moshi)
   private val networkMonitor = NetworkMonitor(appContext)
   private val syncMutex = Mutex()
+  private val menuMutex = Mutex()
+  private val stockRevision = AtomicLong(0L)
 
   private val _isSyncing = MutableStateFlow(false)
   private val _needsAuth = MutableStateFlow(false)
@@ -161,20 +164,28 @@ class PosRepository(context: Context) {
 
     dao.insertTransaction(TransactionEntity.fromDomain(tx, moshi))
 
-    val updatedMenus = mutableListOf<MenuEntity>()
-    cartItems.forEach { cartItem ->
-      val menu = currentMenus[cartItem.id] ?: return@forEach
-      val currentStock = menu.stock
-      if (currentStock != null) {
-        val nextStock = (currentStock - cartItem.qty).coerceAtLeast(0)
-        updatedMenus += menu.copy(stock = nextStock, available = nextStock > 0)
+    menuMutex.withLock {
+      val updatedMenus = mutableListOf<MenuEntity>()
+      val freshMenus = dao.getAllMenusOnce().associateBy { it.id }
+      cartItems.forEach { cartItem ->
+        val menu = freshMenus[cartItem.id] ?: return@forEach
+        val currentStock = menu.stock
+        if (currentStock != null) {
+          val nextStock = (currentStock - cartItem.qty).coerceAtLeast(0)
+          updatedMenus += menu.copy(stock = nextStock, available = nextStock > 0)
+        }
       }
+      if (updatedMenus.isNotEmpty()) {
+        dao.upsertMenus(updatedMenus)
+      }
+      markMenuSyncPending()
     }
-    if (updatedMenus.isNotEmpty()) {
-      dao.upsertMenus(updatedMenus)
-    }
-    preferences.setStockSyncPending(true)
     return tx
+  }
+
+  private suspend fun markMenuSyncPending() {
+    stockRevision.incrementAndGet()
+    preferences.setStockSyncPending(true)
   }
 
   suspend fun addMenu(
@@ -184,49 +195,82 @@ class PosRepository(context: Context) {
     costPrice: Long = 0L,
     stock: Int? = null,
   ) {
-    val current = dao.getAllMenusOnce()
-    val nextOrder = (current.maxOfOrNull { it.sortOrder } ?: 0) + 1
-    val item = MenuItem(
-      id = "mnu-${System.currentTimeMillis()}-${UUID.randomUUID().toString().take(4)}",
-      name = name.trim(),
-      category = category.trim(),
-      price = price.coerceAtLeast(0L),
-      costPrice = costPrice.coerceAtLeast(0L),
-      stock = stock,
-      available = stock?.let { it > 0 } ?: true,
-    )
-    dao.upsertMenu(MenuEntity.fromDomain(item, sortOrder = nextOrder))
-    preferences.setStockSyncPending(true)
+    menuMutex.withLock {
+      val current = dao.getAllMenusOnce()
+      val nextOrder = (current.maxOfOrNull { it.sortOrder } ?: 0) + 1
+      val item = MenuItem(
+        id = "mnu-${System.currentTimeMillis()}-${UUID.randomUUID().toString().take(4)}",
+        name = name.trim(),
+        category = category.trim(),
+        price = price.coerceAtLeast(0L),
+        costPrice = costPrice.coerceAtLeast(0L),
+        stock = stock,
+        available = stock?.let { it > 0 } ?: true,
+      )
+      dao.upsertMenu(MenuEntity.fromDomain(item, sortOrder = nextOrder))
+      markMenuSyncPending()
+    }
+  }
+
+  suspend fun updateMenuDetails(
+    id: String,
+    price: Long,
+    costPrice: Long,
+    stock: Int?,
+    available: Boolean,
+  ) {
+    menuMutex.withLock {
+      val normalizedStock = stock?.coerceAtLeast(0)
+      val normalizedAvailable = if (normalizedStock != null && normalizedStock == 0) false else available
+      dao.updateMenuDetails(
+        id = id,
+        price = price.coerceAtLeast(0L),
+        costPrice = costPrice.coerceAtLeast(0L),
+        stock = normalizedStock,
+        available = normalizedAvailable,
+      )
+      markMenuSyncPending()
+    }
   }
 
   suspend fun updateMenuPrice(id: String, price: Long) {
-    val existing = dao.getAllMenusOnce().find { it.id == id } ?: return
-    dao.upsertMenu(existing.copy(price = price.coerceAtLeast(0L)))
-    preferences.setStockSyncPending(true)
+    menuMutex.withLock {
+      val existing = dao.getAllMenusOnce().find { it.id == id } ?: return
+      dao.upsertMenu(existing.copy(price = price.coerceAtLeast(0L)))
+      markMenuSyncPending()
+    }
   }
 
   suspend fun updateMenuCostPrice(id: String, costPrice: Long) {
-    val existing = dao.getAllMenusOnce().find { it.id == id } ?: return
-    dao.upsertMenu(existing.copy(costPrice = costPrice.coerceAtLeast(0L)))
-    preferences.setStockSyncPending(true)
+    menuMutex.withLock {
+      val existing = dao.getAllMenusOnce().find { it.id == id } ?: return
+      dao.upsertMenu(existing.copy(costPrice = costPrice.coerceAtLeast(0L)))
+      markMenuSyncPending()
+    }
   }
 
   suspend fun updateMenuStock(id: String, stock: Int?) {
-    val existing = dao.getAllMenusOnce().find { it.id == id } ?: return
-    val nextAvailable = if (stock == null) existing.available else stock > 0
-    dao.upsertMenu(existing.copy(stock = stock?.coerceAtLeast(0), available = nextAvailable))
-    preferences.setStockSyncPending(true)
+    menuMutex.withLock {
+      val existing = dao.getAllMenusOnce().find { it.id == id } ?: return
+      val nextAvailable = if (stock == null) existing.available else stock > 0
+      dao.upsertMenu(existing.copy(stock = stock?.coerceAtLeast(0), available = nextAvailable))
+      markMenuSyncPending()
+    }
   }
 
   suspend fun toggleMenuAvailable(id: String) {
-    val existing = dao.getAllMenusOnce().find { it.id == id } ?: return
-    dao.upsertMenu(existing.copy(available = !existing.available))
-    preferences.setStockSyncPending(true)
+    menuMutex.withLock {
+      val existing = dao.getAllMenusOnce().find { it.id == id } ?: return
+      dao.upsertMenu(existing.copy(available = !existing.available))
+      markMenuSyncPending()
+    }
   }
 
   suspend fun deleteMenu(id: String) {
-    dao.deleteMenuById(id)
-    preferences.setStockSyncPending(true)
+    menuMutex.withLock {
+      dao.deleteMenuById(id)
+      markMenuSyncPending()
+    }
   }
 
   suspend fun deleteSyncedTransaction(id: String) {
@@ -341,13 +385,16 @@ class PosRepository(context: Context) {
 
       var syncedMenu = false
       if (settings.stockSyncPending || manual) {
-        val allMenus = dao.getAllMenusOnce().map { it.toDomain() }
+        val revisionBeforeSend = stockRevision.get()
+        val allMenus = menuMutex.withLock { dao.getAllMenusOnce().map { it.toDomain() } }
         appsScriptClient.syncMenuStocks(
           webAppUrl = settings.webAppUrl,
           spreadsheetId = settings.spreadsheetId,
           menus = allMenus,
         )
-        preferences.setStockSyncPending(false)
+        if (stockRevision.get() == revisionBeforeSend) {
+          preferences.setStockSyncPending(false)
+        }
         syncedMenu = true
       }
 
@@ -462,7 +509,8 @@ class PosRepository(context: Context) {
 
       var syncedMenu = false
       if (settings.stockSyncPending || manual) {
-        val allMenus = dao.getAllMenusOnce().map { it.toDomain() }
+        val revisionBeforeSend = stockRevision.get()
+        val allMenus = menuMutex.withLock { dao.getAllMenusOnce().map { it.toDomain() } }
         val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
         val rows = buildList {
           add(MENU_HEADERS)
@@ -488,7 +536,9 @@ class PosRepository(context: Context) {
           range = "$TAB_STOK_MENU!A1:H${rows.size}",
           body = ValueRangeDto(values = rows),
         )
-        preferences.setStockSyncPending(false)
+        if (stockRevision.get() == revisionBeforeSend) {
+          preferences.setStockSyncPending(false)
+        }
         syncedMenu = true
       }
 

@@ -410,6 +410,48 @@ class PosViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
+  fun updateMenuDetails(
+    id: String,
+    priceRaw: String,
+    costRaw: String,
+    stockRaw: String,
+    available: Boolean,
+  ) {
+    val price = priceRaw.trim().toLongOrNull()
+    if (price == null || price < 0L) {
+      emitToast("Harga jual tidak valid.")
+      return
+    }
+    val cost = if (costRaw.isBlank()) 0L else costRaw.trim().toLongOrNull()
+    if (cost == null || cost < 0L) {
+      emitToast("Harga modal tidak valid.")
+      return
+    }
+    val stock = if (stockRaw.isBlank()) null else stockRaw.trim().toIntOrNull()
+    if (stockRaw.isNotBlank() && (stock == null || stock < 0)) {
+      emitToast("Stok harus bilangan bulat 0 atau lebih.")
+      return
+    }
+    viewModelScope.launch {
+      repository.updateMenuDetails(
+        id = id,
+        price = price,
+        costPrice = cost,
+        stock = stock,
+        available = available,
+      )
+      _draft.update { state ->
+        state.copy(
+          cart = state.cart.map { item ->
+            if (item.id == id) item.copy(price = price, costPrice = cost) else item
+          }
+        )
+      }
+      emitToast("Harga & stok menu diperbarui!")
+      repository.syncNow(manual = false)
+    }
+  }
+
   fun updateMenuPrice(id: String, raw: String) {
     val price = raw.trim().toLongOrNull()
     if (price == null || price < 0L) {
@@ -456,6 +498,9 @@ class PosViewModel(application: Application) : AndroidViewModel(application) {
   fun deleteMenu(id: String) {
     viewModelScope.launch {
       repository.deleteMenu(id)
+      _draft.update { state ->
+        state.copy(cart = state.cart.filterNot { it.id == id })
+      }
       emitToast("Menu dihapus. Menyinkronkan ke tab Stok_Menu...")
       repository.syncNow(manual = false)
     }
