@@ -1,5 +1,5 @@
 {
-  "name": "Seblak Kasir",
+  "name": "Rok Pendek",
   "description": "Aplikasi kasir POS mandiri untuk Seblak Rok Péndék Tita Agustina dengan integrasi langsung Google Sheets API dan mode offline.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]

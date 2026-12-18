@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "Seblak Kasir"
+rootProject.name = "Rok Pendek"
 
 include(":app")
