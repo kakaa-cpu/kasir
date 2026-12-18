@@ -41,13 +41,16 @@ class GoogleSheetsAuthManager(private val context: Context) {
         else -> AuthCheckResult.Failed("Token akses Google Sheets tidak tersedia.")
       }
     } catch (e: ApiException) {
-      AuthCheckResult.Failed(e.localizedMessage ?: "Gagal meminta otorisasi Google (${e.statusCode}).")
+      AuthCheckResult.Failed(mapApiExceptionMessage(e))
     } catch (e: Exception) {
       AuthCheckResult.Failed(e.localizedMessage ?: "Gagal menghubungi layanan Google Play.")
     }
   }
 
   fun parseConsentResult(intent: Intent?): Result<String> {
+    if (intent == null) {
+      return Result.failure(IllegalStateException("Otorisasi Google Sheets dibatalkan atau tidak ada respons."))
+    }
     return try {
       val result = Identity.getAuthorizationClient(context).getAuthorizationResultFromIntent(intent)
       val token = result.accessToken
@@ -57,9 +60,19 @@ class GoogleSheetsAuthManager(private val context: Context) {
         Result.failure(IllegalStateException("Izin Google Sheets dibatalkan atau token kosong."))
       }
     } catch (e: ApiException) {
-      Result.failure(IllegalStateException("Otorisasi ditolak (${e.statusCode}).", e))
+      Result.failure(IllegalStateException(mapApiExceptionMessage(e), e))
     } catch (e: Exception) {
       Result.failure(e)
+    }
+  }
+
+  private fun mapApiExceptionMessage(e: ApiException): String {
+    return when (e.statusCode) {
+      10 -> "Konfigurasi OAuth Android belum terdaftar (Error 10: DEVELOPER_ERROR). Pastikan Android OAuth Client ID dengan Package & SHA-1 aplikasi sudah dibuat di Google Cloud Console."
+      7 -> "Gagal terhubung ke server Google (Error 7: Jaringan). Periksa koneksi internet Anda."
+      16, 12501 -> "Login / izin Google Sheets dibatalkan (Error ${e.statusCode})."
+      12500 -> "Gagal masuk ke akun Google (Error 12500). Pastikan email terdaftar sebagai Test User di OAuth Consent Screen dan Google Play Services aktif."
+      else -> "Gagal otorisasi Google (Kode ${e.statusCode}): ${e.localizedMessage ?: "Terjadi kesalahan."}"
     }
   }
 

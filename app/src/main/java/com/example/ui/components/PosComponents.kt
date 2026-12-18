@@ -73,6 +73,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -86,6 +87,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.R
 import com.example.data.local.PosSettings
+import com.example.data.local.SheetSyncMode
 import com.example.model.CartItem
 import com.example.model.PaymentMethod
 import com.example.model.PosTransaction
@@ -184,7 +186,7 @@ fun SyncStatusPill(
   modifier: Modifier = Modifier,
 ) {
   val (icon, label, tint) = when (syncStatus) {
-    is SyncStatus.Synced -> Triple(Icons.Filled.CloudDone, "Sheet Aktif", Color(0xFF86EFAC))
+    is SyncStatus.Synced -> Triple(Icons.Filled.CloudDone, "Sheet Real-Time", Color(0xFF86EFAC))
     is SyncStatus.Syncing -> Triple(Icons.Filled.CloudSync, "Sync (${syncStatus.pendingCount})", Color(0xFFFDE047))
     is SyncStatus.Pending -> Triple(Icons.Filled.CloudUpload, "Antre (${syncStatus.pendingCount})", Color(0xFFFDE047))
     is SyncStatus.Offline -> Triple(
@@ -1001,6 +1003,9 @@ fun GoogleSheetsConfigDialog(
   settings: PosSettings?,
   spreadsheetTitle: String?,
   syncStatus: SyncStatus,
+  onSelectSyncMode: (SheetSyncMode) -> Unit,
+  onSaveAppsScriptConfig: (webAppUrl: String, spreadsheetId: String) -> Unit,
+  onSaveAndSyncAppsScript: (webAppUrl: String, spreadsheetId: String) -> Unit,
   onSaveSpreadsheetId: (String) -> Unit,
   onConnectAccount: () -> Unit,
   onSyncNow: () -> Unit,
@@ -1008,6 +1013,10 @@ fun GoogleSheetsConfigDialog(
   onDisconnect: () -> Unit,
   onDismiss: () -> Unit,
 ) {
+  val activeMode = settings?.syncMode ?: SheetSyncMode.APPS_SCRIPT
+  var webAppUrlInput by remember(settings?.webAppUrl) {
+    mutableStateOf(settings?.webAppUrl.orEmpty())
+  }
   var sheetIdInput by remember(settings?.spreadsheetId) {
     mutableStateOf(settings?.spreadsheetId.orEmpty())
   }
@@ -1036,13 +1045,40 @@ fun GoogleSheetsConfigDialog(
           horizontalArrangement = Arrangement.SpaceBetween,
         ) {
           Text(
-            text = "Integrasi Google Sheets API",
+            text = "Koneksi Google Sheet",
             style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.ExtraBold,
           )
           IconButton(onClick = onDismiss) {
             Icon(Icons.Filled.Close, contentDescription = "Tutup pengaturan Sheet")
           }
+        }
+
+        // Mode switcher: Apps Script (HTML default, no login required) vs Sheets API OAuth
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          FilterChip(
+            selected = activeMode == SheetSyncMode.APPS_SCRIPT,
+            onClick = { onSelectSyncMode(SheetSyncMode.APPS_SCRIPT) },
+            label = { Text("Apps Script (Langsung)") },
+            colors = FilterChipDefaults.filterChipColors(
+              selectedContainerColor = ChiliPrimary,
+              selectedLabelColor = Color.White,
+            ),
+            modifier = Modifier.weight(1f),
+          )
+          FilterChip(
+            selected = activeMode == SheetSyncMode.SHEETS_API,
+            onClick = { onSelectSyncMode(SheetSyncMode.SHEETS_API) },
+            label = { Text("Sheets API (OAuth)") },
+            colors = FilterChipDefaults.filterChipColors(
+              selectedContainerColor = ChiliPrimary,
+              selectedLabelColor = Color.White,
+            ),
+            modifier = Modifier.weight(1f),
+          )
         }
 
         Surface(
@@ -1056,23 +1092,37 @@ fun GoogleSheetsConfigDialog(
               .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
           ) {
-            Text(
-              text = "Akun Google Terhubung:",
-              style = MaterialTheme.typography.labelMedium,
-              color = OnEmeraldContainer,
-            )
-            Text(
-              text = settings?.connectedEmail ?: "Belum terhubung (silakan klik Hubungkan Akun)",
-              style = MaterialTheme.typography.titleSmall,
-              fontWeight = FontWeight.Bold,
-              color = OnEmeraldContainer,
-            )
-            if (!spreadsheetTitle.isNullOrBlank()) {
+            if (activeMode == SheetSyncMode.APPS_SCRIPT) {
               Text(
-                text = "Spreadsheet: $spreadsheetTitle",
-                style = MaterialTheme.typography.bodySmall,
+                text = "Mode Apps Script Web App (Sesuai HTML)",
+                style = MaterialTheme.typography.labelMedium,
                 color = OnEmeraldContainer,
               )
+              Text(
+                text = "Langsung Aktif Tanpa Login Google",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = OnEmeraldContainer,
+              )
+            } else {
+              Text(
+                text = "Akun Google Terhubung:",
+                style = MaterialTheme.typography.labelMedium,
+                color = OnEmeraldContainer,
+              )
+              Text(
+                text = settings?.connectedEmail ?: "Belum terhubung (silakan klik Hubungkan Akun)",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = OnEmeraldContainer,
+              )
+              if (!spreadsheetTitle.isNullOrBlank()) {
+                Text(
+                  text = "Spreadsheet: $spreadsheetTitle",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = OnEmeraldContainer,
+                )
+              }
             }
             settings?.lastSyncedAt?.let { ts ->
               val fmt = SimpleDateFormat("dd MMM yyyy HH:mm", Locale.getDefault())
@@ -1082,14 +1132,38 @@ fun GoogleSheetsConfigDialog(
                 color = OnEmeraldContainer,
               )
             }
-            if (syncStatus is SyncStatus.Error) {
-              Text(
-                text = syncStatus.message,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error,
-              )
+            val errorMessage = (syncStatus as? SyncStatus.Error)?.message ?: settings?.lastSyncError
+            if (!errorMessage.isNullOrBlank()) {
+              Surface(
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.errorContainer,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.4f)),
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(top = 6.dp),
+              ) {
+                Text(
+                  text = errorMessage,
+                  style = MaterialTheme.typography.bodySmall,
+                  fontWeight = FontWeight.SemiBold,
+                  color = MaterialTheme.colorScheme.onErrorContainer,
+                  modifier = Modifier.padding(10.dp),
+                )
+              }
             }
           }
+        }
+
+        if (activeMode == SheetSyncMode.APPS_SCRIPT) {
+          OutlinedTextField(
+            value = webAppUrlInput,
+            onValueChange = { webAppUrlInput = it },
+            label = { Text("URL Web App Apps Script (/exec)") },
+            singleLine = true,
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("webapp_url_input"),
+          )
         }
 
         OutlinedTextField(
@@ -1097,7 +1171,13 @@ fun GoogleSheetsConfigDialog(
           onValueChange = { sheetIdInput = it },
           label = { Text("Spreadsheet ID atau URL Google Sheet") },
           supportingText = {
-            Text("Otomatis memakai tab \"Transaksi\" & \"Stok_Menu\" langsung via Google Sheets API v4.")
+            Text(
+              if (activeMode == SheetSyncMode.APPS_SCRIPT) {
+                "Mengirim transaksi & stok menu ke Apps Script Web App persis seperti versi HTML."
+              } else {
+                "Otomatis memakai tab \"Transaksi\" & \"Stok_Menu\" langsung via Google Sheets API v4."
+              }
+            )
           },
           singleLine = true,
           modifier = Modifier
@@ -1105,64 +1185,93 @@ fun GoogleSheetsConfigDialog(
             .testTag("spreadsheet_id_input"),
         )
 
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          OutlinedButton(
-            onClick = { onSaveSpreadsheetId(sheetIdInput) },
-            modifier = Modifier
-              .weight(1f)
-              .heightIn(min = 48.dp),
+        if (activeMode == SheetSyncMode.APPS_SCRIPT) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
-            Text("Simpan ID")
+            OutlinedButton(
+              onClick = { onSaveAppsScriptConfig(webAppUrlInput, sheetIdInput) },
+              modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp)
+                .testTag("save_apps_script_config_button"),
+            ) {
+              Text("Simpan")
+            }
+            Button(
+              onClick = { onSaveAndSyncAppsScript(webAppUrlInput, sheetIdInput) },
+              colors = ButtonDefaults.buttonColors(containerColor = EmeraldSuccess),
+              modifier = Modifier
+                .weight(1.3f)
+                .heightIn(min = 48.dp)
+                .testTag("sync_now_button"),
+            ) {
+              Icon(Icons.Filled.CloudSync, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Sinkronkan")
+            }
           }
-          Button(
-            onClick = onConnectAccount,
-            modifier = Modifier
-              .weight(1.3f)
-              .heightIn(min = 48.dp)
-              .testTag("connect_google_sheets_button"),
+        } else {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
-            Icon(Icons.Filled.Key, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(if (settings?.connectedEmail == null) "Hubungkan Akun" else "Ganti / Izin Ulang")
+            OutlinedButton(
+              onClick = { onSaveSpreadsheetId(sheetIdInput) },
+              modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp),
+            ) {
+              Text("Simpan ID")
+            }
+            Button(
+              onClick = onConnectAccount,
+              modifier = Modifier
+                .weight(1.3f)
+                .heightIn(min = 48.dp)
+                .testTag("connect_google_sheets_button"),
+            ) {
+              Icon(Icons.Filled.Key, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text(if (settings?.connectedEmail == null) "Hubungkan Akun" else "Ganti / Izin Ulang")
+            }
           }
-        }
 
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          Button(
-            onClick = onSyncNow,
-            colors = ButtonDefaults.buttonColors(containerColor = EmeraldSuccess),
-            modifier = Modifier
-              .weight(1f)
-              .heightIn(min = 48.dp)
-              .testTag("sync_now_button"),
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
-            Icon(Icons.Filled.CloudSync, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(modifier = Modifier.width(6.dp))
-            Text("Sinkronkan")
+            Button(
+              onClick = onSyncNow,
+              colors = ButtonDefaults.buttonColors(containerColor = EmeraldSuccess),
+              modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp)
+                .testTag("sync_now_button"),
+            ) {
+              Icon(Icons.Filled.CloudSync, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Sinkronkan")
+            }
+            OutlinedButton(
+              onClick = onPullMenus,
+              modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp)
+                .testTag("pull_menus_button"),
+            ) {
+              Text("Tarik Menu")
+            }
           }
-          OutlinedButton(
-            onClick = onPullMenus,
-            modifier = Modifier
-              .weight(1f)
-              .heightIn(min = 48.dp)
-              .testTag("pull_menus_button"),
-          ) {
-            Text("Tarik Menu")
-          }
-        }
 
-        if (settings?.connectedEmail != null) {
-          TextButton(
-            onClick = onDisconnect,
-            modifier = Modifier.align(Alignment.End),
-          ) {
-            Text("Putuskan Akun Google", color = MaterialTheme.colorScheme.error)
+          if (settings?.connectedEmail != null) {
+            TextButton(
+              onClick = onDisconnect,
+              modifier = Modifier.align(Alignment.End),
+            ) {
+              Text("Putuskan Akun Google", color = MaterialTheme.colorScheme.error)
+            }
           }
         }
       }

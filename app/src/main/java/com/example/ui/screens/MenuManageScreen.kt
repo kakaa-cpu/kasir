@@ -53,6 +53,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.data.InitialMenus
+import com.example.data.local.SheetSyncMode
 import com.example.model.MenuItem
 import com.example.ui.PosUiState
 import com.example.ui.theme.ChiliDark
@@ -156,14 +157,19 @@ fun MenuManageScreen(
             .padding(14.dp),
           verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+          val isAppsScript = (state.settings?.syncMode ?: SheetSyncMode.APPS_SCRIPT) == SheetSyncMode.APPS_SCRIPT
           Text(
-            text = "Koneksi Google Sheets API (Langsung)",
+            text = if (isAppsScript) "Koneksi Google Sheet (Real-Time)" else "Koneksi Google Sheets API (OAuth)",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.ExtraBold,
           )
           Text(
             text = buildString {
-              append("Akun: ${state.settings?.connectedEmail ?: "Belum dihubungkan"}")
+              if (isAppsScript) {
+                append("Mode: Apps Script Web App (Langsung Aktif)")
+              } else {
+                append("Akun: ${state.settings?.connectedEmail ?: "Belum dihubungkan"}")
+              }
               append("\nSheet ID: ${state.settings?.spreadsheetId.orEmpty()}")
             },
             style = MaterialTheme.typography.bodySmall,

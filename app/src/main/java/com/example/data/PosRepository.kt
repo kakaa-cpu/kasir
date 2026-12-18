@@ -7,9 +7,11 @@ import com.example.data.local.PosDao
 import com.example.data.local.PosDatabase
 import com.example.data.local.PosPreferences
 import com.example.data.local.PosSettings
+import com.example.data.local.SheetSyncMode
 import com.example.data.local.TransactionEntity
 import com.example.data.remote.AddSheetProperties
 import com.example.data.remote.AddSheetRequest
+import com.example.data.remote.AppsScriptSyncClient
 import com.example.data.remote.AuthCheckResult
 import com.example.data.remote.BatchUpdateRequestItem
 import com.example.data.remote.BatchUpdateSpreadsheetRequest
@@ -55,6 +57,7 @@ class PosRepository(context: Context) {
   private val preferences = PosPreferences(appContext)
   private val authManager = GoogleSheetsAuthManager(appContext)
   private val sheetsApi = GoogleSheetsApiService.create(moshi)
+  private val appsScriptClient = AppsScriptSyncClient(moshi)
   private val networkMonitor = NetworkMonitor(appContext)
   private val syncMutex = Mutex()
 
@@ -85,8 +88,8 @@ class PosRepository(context: Context) {
       when {
         !online -> SyncStatus.Offline(pending)
         syncing -> SyncStatus.Syncing(pending)
-        needsAuth -> SyncStatus.NeedsAuth(pending)
-        !settings.lastSyncError.isNullOrBlank() && pending > 0 ->
+        settings.syncMode == SheetSyncMode.SHEETS_API && needsAuth -> SyncStatus.NeedsAuth(pending)
+        !settings.lastSyncError.isNullOrBlank() ->
           SyncStatus.Error(settings.lastSyncError, pending)
         pending > 0 -> SyncStatus.Pending(pending)
         else -> SyncStatus.Synced(settings.lastSyncedAt)
@@ -102,6 +105,7 @@ class PosRepository(context: Context) {
       }
       dao.upsertMenus(entities)
       preferences.setInitialMenusSeeded(true)
+      preferences.setStockSyncPending(true)
     }
   }
 
@@ -229,16 +233,49 @@ class PosRepository(context: Context) {
     dao.deleteSyncedTransactionById(id)
   }
 
+  suspend fun updateSyncMode(mode: SheetSyncMode) {
+    preferences.setSyncMode(mode)
+    preferences.setLastSyncError(null)
+    if (mode == SheetSyncMode.APPS_SCRIPT) {
+      _needsAuth.value = false
+    }
+  }
+
+  suspend fun updateWebAppUrl(rawUrl: String) {
+    preferences.setWebAppUrl(rawUrl)
+    preferences.setLastSyncError(null)
+  }
+
   suspend fun updateSpreadsheetId(rawInput: String) {
     val extracted = CurrencyFormatter.parseSpreadsheetId(rawInput)
     if (extracted.isNotBlank()) {
       preferences.setSpreadsheetId(extracted)
+      preferences.setLastSyncError(null)
       _spreadsheetTitle.value = null
     }
   }
 
+  suspend fun hasPendingWork(): Boolean {
+    val settings = preferences.getSettings()
+    return settings.stockSyncPending || dao.getUnsyncedTransactions().isNotEmpty()
+  }
+
   suspend fun requestInteractiveAuthorization(): AuthCheckResult {
-    return authManager.authorize()
+    val result = authManager.authorize()
+    when (result) {
+      is AuthCheckResult.Authorized -> {
+        _needsAuth.value = false
+        preferences.setLastSyncError(null)
+      }
+      is AuthCheckResult.NeedsConsent -> {
+        _needsAuth.value = true
+      }
+      is AuthCheckResult.Failed -> {
+        _needsAuth.value = true
+        preferences.setLastSyncError(result.message)
+      }
+    }
+    return result
   }
 
   suspend fun handleConsentResultAndSync(intent: android.content.Intent?): SyncActionOutcome {
@@ -249,6 +286,7 @@ class PosRepository(context: Context) {
       return SyncActionOutcome.Error(msg)
     }
     _needsAuth.value = false
+    preferences.setLastSyncError(null)
     runCatching {
       val info = sheetsApi.getUserInfo(bearerToken = "Bearer $token")
       if (!info.email.isNullOrBlank()) {
@@ -260,6 +298,7 @@ class PosRepository(context: Context) {
 
   suspend fun disconnectAccount() {
     preferences.setConnectedEmail(null)
+    preferences.setLastSyncError(null)
     _needsAuth.value = true
     _spreadsheetTitle.value = null
   }
@@ -272,154 +311,207 @@ class PosRepository(context: Context) {
     return syncMutex.withLock {
       _isSyncing.value = true
       try {
-        val token =
-          if (!tokenOverride.isNullOrBlank()) {
-            tokenOverride
-          } else {
-            when (val auth = authManager.authorize()) {
-              is AuthCheckResult.Authorized -> {
-                _needsAuth.value = false
-                if (preferences.getSettings().connectedEmail == null) {
-                  runCatching {
-                    val info = sheetsApi.getUserInfo(bearerToken = "Bearer ${auth.accessToken}")
-                    if (!info.email.isNullOrBlank()) preferences.setConnectedEmail(info.email)
-                  }
-                }
-                auth.accessToken
-              }
-              is AuthCheckResult.NeedsConsent -> {
-                _needsAuth.value = true
-                return@withLock if (manual) {
-                  SyncActionOutcome.NeedsConsent(auth.pendingIntent)
-                } else {
-                  SyncActionOutcome.Error("Perlu izin akses Google Sheets.")
-                }
-              }
-              is AuthCheckResult.Failed -> {
-                preferences.setLastSyncError(auth.message)
-                return@withLock SyncActionOutcome.Error(auth.message)
-              }
-            }
-          }
-
-        val bearer = "Bearer $token"
         val settings = preferences.getSettings()
-        val spreadsheetId = settings.spreadsheetId
-
-        ensureSheetsAndHeaders(bearer, spreadsheetId)
-
-        var syncedTxCount = 0
-        val unsynced = dao.getUnsyncedTransactions()
-        if (unsynced.isNotEmpty()) {
-          val existingIds =
-            runCatching {
-              sheetsApi.getValues(bearer, spreadsheetId, "$TAB_TRANSAKSI!A2:A")
-                .values
-                .orEmpty()
-                .mapNotNull { row -> row.firstOrNull()?.trim() }
-                .toSet()
-            }.getOrDefault(emptySet())
-
-          val toAppend = unsynced.filterNot { it.id in existingIds }
-          val alreadyInSheetIds = unsynced.filter { it.id in existingIds }.map { it.id }
-
-          if (alreadyInSheetIds.isNotEmpty()) {
-            dao.markTransactionsSynced(alreadyInSheetIds)
-          }
-
-          if (toAppend.isNotEmpty()) {
-            val rows = toAppend.map { entity ->
-              val tx = entity.toDomain(moshi)
-              listOf(
-                tx.id,
-                tx.date,
-                tx.time,
-                tx.customer,
-                tx.tableOrType,
-                tx.spice,
-                tx.itemsSummary,
-                tx.total.toString(),
-                tx.paymentMethod,
-                tx.cashReceived.toString(),
-                tx.change.toString(),
-                tx.totalCost.toString(),
-                (tx.total - tx.totalCost).toString(),
-              )
-            }
-            sheetsApi.appendValues(
-              bearerToken = bearer,
-              spreadsheetId = spreadsheetId,
-              range = "$TAB_TRANSAKSI!A:M",
-              body = ValueRangeDto(values = rows),
-            )
-            dao.markTransactionsSynced(toAppend.map { it.id })
-            syncedTxCount = toAppend.size
-          }
+        if (settings.syncMode == SheetSyncMode.APPS_SCRIPT && tokenOverride.isNullOrBlank()) {
+          return@withLock syncViaAppsScript(settings, manual)
         }
-
-        var syncedMenu = false
-        if (settings.stockSyncPending || manual) {
-          val allMenus = dao.getAllMenusOnce().map { it.toDomain() }
-          val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
-          val rows = buildList {
-            add(MENU_HEADERS)
-            allMenus.forEach { m ->
-              add(
-                listOf(
-                  m.id,
-                  m.name,
-                  m.category,
-                  m.price.toString(),
-                  m.costPrice.toString(),
-                  m.stock?.toString() ?: "",
-                  if (m.available) "Tersedia" else "Habis",
-                  timestamp,
-                )
-              )
-            }
-          }
-          sheetsApi.clearValues(bearer, spreadsheetId, "$TAB_STOK_MENU!A2:H")
-          sheetsApi.updateValues(
-            bearerToken = bearer,
-            spreadsheetId = spreadsheetId,
-            range = "$TAB_STOK_MENU!A1:H${rows.size}",
-            body = ValueRangeDto(values = rows),
-          )
-          preferences.setStockSyncPending(false)
-          syncedMenu = true
-        }
-
-        preferences.markSyncSuccess(System.currentTimeMillis())
-
-        val message = when {
-          syncedTxCount > 0 && syncedMenu ->
-            "$syncedTxCount transaksi & daftar menu tersinkron ke Google Sheets!"
-          syncedTxCount > 0 ->
-            "$syncedTxCount transaksi tersinkron ke Google Sheets!"
-          syncedMenu ->
-            "Daftar menu & stok berhasil diperbarui di Google Sheets!"
-          else -> "Semua data sudah tersinkron dengan Google Sheets."
-        }
-        SyncActionOutcome.Success(message)
-      } catch (e: HttpException) {
-        val msg = when (e.code()) {
-          401 -> {
-            _needsAuth.value = true
-            "Sesi izin Google Sheets kedaluwarsa. Hubungkan ulang akun."
-          }
-          403 -> "Akses ke Spreadsheet ditolak. Pastikan akun Google memiliki izin Edit."
-          404 -> "Spreadsheet ID tidak ditemukan. Periksa ID Google Sheet Anda."
-          else -> "Gagal sinkronisasi Google Sheets (HTTP ${e.code()})."
-        }
-        preferences.setLastSyncError(msg)
-        SyncActionOutcome.Error(msg)
-      } catch (e: Exception) {
-        val msg = e.localizedMessage ?: "Gagal terhubung ke Google Sheets API."
-        preferences.setLastSyncError(msg)
-        SyncActionOutcome.Error(msg)
+        return@withLock syncViaSheetsApi(settings, manual, tokenOverride)
       } finally {
         _isSyncing.value = false
       }
+    }
+  }
+
+  private suspend fun syncViaAppsScript(settings: PosSettings, manual: Boolean): SyncActionOutcome {
+    return try {
+      var syncedTxCount = 0
+      val unsyncedEntities = dao.getUnsyncedTransactions()
+      if (unsyncedEntities.isNotEmpty()) {
+        val batch = unsyncedEntities.map { it.toDomain(moshi) }
+        val syncedIds = appsScriptClient.syncTransactionsBatch(
+          webAppUrl = settings.webAppUrl,
+          spreadsheetId = settings.spreadsheetId,
+          transactions = batch,
+        )
+        if (syncedIds.isNotEmpty()) {
+          dao.markTransactionsSynced(syncedIds)
+          syncedTxCount = syncedIds.size
+        }
+      }
+
+      var syncedMenu = false
+      if (settings.stockSyncPending || manual) {
+        val allMenus = dao.getAllMenusOnce().map { it.toDomain() }
+        appsScriptClient.syncMenuStocks(
+          webAppUrl = settings.webAppUrl,
+          spreadsheetId = settings.spreadsheetId,
+          menus = allMenus,
+        )
+        preferences.setStockSyncPending(false)
+        syncedMenu = true
+      }
+
+      preferences.markSyncSuccess(System.currentTimeMillis())
+
+      val message = when {
+        syncedTxCount > 0 && syncedMenu ->
+          "$syncedTxCount transaksi & stok menu tersinkron ke Google Sheet!"
+        syncedTxCount > 0 ->
+          "$syncedTxCount transaksi tersinkron ke Google Sheet!"
+        syncedMenu ->
+          "Stok menu berhasil diperbarui di tab Stok_Menu!"
+        else -> "Semua transaksi sudah tercatat di Google Sheet!"
+      }
+      SyncActionOutcome.Success(message)
+    } catch (e: Exception) {
+      val msg = e.localizedMessage ?: "Gagal terhubung ke Apps Script Google Sheet."
+      preferences.setLastSyncError(msg)
+      SyncActionOutcome.Error(msg)
+    }
+  }
+
+  private suspend fun syncViaSheetsApi(
+    settings: PosSettings,
+    manual: Boolean,
+    tokenOverride: String?,
+  ): SyncActionOutcome {
+    return try {
+      val token =
+        if (!tokenOverride.isNullOrBlank()) {
+          tokenOverride
+        } else {
+          when (val auth = authManager.authorize()) {
+            is AuthCheckResult.Authorized -> {
+              _needsAuth.value = false
+              if (settings.connectedEmail == null) {
+                runCatching {
+                  val info = sheetsApi.getUserInfo(bearerToken = "Bearer ${auth.accessToken}")
+                  if (!info.email.isNullOrBlank()) preferences.setConnectedEmail(info.email)
+                }
+              }
+              auth.accessToken
+            }
+            is AuthCheckResult.NeedsConsent -> {
+              _needsAuth.value = true
+              return if (manual) {
+                SyncActionOutcome.NeedsConsent(auth.pendingIntent)
+              } else {
+                SyncActionOutcome.Error("Perlu izin akses Google Sheets.")
+              }
+            }
+            is AuthCheckResult.Failed -> {
+              preferences.setLastSyncError(auth.message)
+              return SyncActionOutcome.Error(auth.message)
+            }
+          }
+        }
+
+      val bearer = "Bearer $token"
+      val spreadsheetId = settings.spreadsheetId
+
+      ensureSheetsAndHeaders(bearer, spreadsheetId)
+
+      var syncedTxCount = 0
+      val unsynced = dao.getUnsyncedTransactions()
+      if (unsynced.isNotEmpty()) {
+        val existingIds =
+          runCatching {
+            sheetsApi.getValues(bearer, spreadsheetId, "$TAB_TRANSAKSI!A2:A")
+              .values
+              .orEmpty()
+              .mapNotNull { row -> row.firstOrNull()?.trim() }
+              .toSet()
+          }.getOrDefault(emptySet())
+
+        val toAppend = unsynced.filterNot { it.id in existingIds }
+        val alreadyInSheetIds = unsynced.filter { it.id in existingIds }.map { it.id }
+
+        if (alreadyInSheetIds.isNotEmpty()) {
+          dao.markTransactionsSynced(alreadyInSheetIds)
+        }
+
+        if (toAppend.isNotEmpty()) {
+          val rows = toAppend.map { entity ->
+            val tx = entity.toDomain(moshi)
+            listOf(
+              tx.id,
+              tx.date,
+              tx.time,
+              tx.customer,
+              tx.tableOrType,
+              tx.spice,
+              tx.itemsSummary,
+              tx.total.toString(),
+              tx.paymentMethod,
+              tx.cashReceived.toString(),
+              tx.change.toString(),
+              tx.totalCost.toString(),
+              (tx.total - tx.totalCost).toString(),
+            )
+          }
+          sheetsApi.appendValues(
+            bearerToken = bearer,
+            spreadsheetId = spreadsheetId,
+            range = "$TAB_TRANSAKSI!A:M",
+            body = ValueRangeDto(values = rows),
+          )
+          dao.markTransactionsSynced(toAppend.map { it.id })
+          syncedTxCount = toAppend.size
+        }
+      }
+
+      var syncedMenu = false
+      if (settings.stockSyncPending || manual) {
+        val allMenus = dao.getAllMenusOnce().map { it.toDomain() }
+        val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+        val rows = buildList {
+          add(MENU_HEADERS)
+          allMenus.forEach { m ->
+            add(
+              listOf(
+                m.id,
+                m.name,
+                m.category,
+                m.price.toString(),
+                m.costPrice.toString(),
+                m.stock?.toString() ?: "",
+                if (m.available) "Tersedia" else "Habis",
+                timestamp,
+              )
+            )
+          }
+        }
+        sheetsApi.clearValues(bearer, spreadsheetId, "$TAB_STOK_MENU!A2:H")
+        sheetsApi.updateValues(
+          bearerToken = bearer,
+          spreadsheetId = spreadsheetId,
+          range = "$TAB_STOK_MENU!A1:H${rows.size}",
+          body = ValueRangeDto(values = rows),
+        )
+        preferences.setStockSyncPending(false)
+        syncedMenu = true
+      }
+
+      preferences.markSyncSuccess(System.currentTimeMillis())
+
+      val message = when {
+        syncedTxCount > 0 && syncedMenu ->
+          "$syncedTxCount transaksi & daftar menu tersinkron ke Google Sheets!"
+        syncedTxCount > 0 ->
+          "$syncedTxCount transaksi tersinkron ke Google Sheets!"
+        syncedMenu ->
+          "Daftar menu & stok berhasil diperbarui di Google Sheets!"
+        else -> "Semua data sudah tersinkron dengan Google Sheets."
+      }
+      SyncActionOutcome.Success(message)
+    } catch (e: HttpException) {
+      val msg = mapHttpException(e)
+      preferences.setLastSyncError(msg)
+      SyncActionOutcome.Error(msg)
+    } catch (e: Exception) {
+      val msg = e.localizedMessage ?: "Gagal terhubung ke Google Sheets API."
+      preferences.setLastSyncError(msg)
+      SyncActionOutcome.Error(msg)
     }
   }
 
@@ -491,12 +583,37 @@ class PosRepository(context: Context) {
         preferences.markSyncSuccess(System.currentTimeMillis())
         SyncActionOutcome.Success("${parsed.size} menu berhasil dimuat dari Google Sheets!")
       } catch (e: HttpException) {
-        SyncActionOutcome.Error("Gagal membaca tab Stok_Menu (HTTP ${e.code()}).")
+        val msg = mapHttpException(e)
+        preferences.setLastSyncError(msg)
+        SyncActionOutcome.Error(msg)
       } catch (e: Exception) {
-        SyncActionOutcome.Error(e.localizedMessage ?: "Gagal menarik menu dari Google Sheets.")
+        val msg = e.localizedMessage ?: "Gagal menarik menu dari Google Sheets."
+        preferences.setLastSyncError(msg)
+        SyncActionOutcome.Error(msg)
       } finally {
         _isSyncing.value = false
       }
+    }
+  }
+
+  private fun mapHttpException(e: HttpException): String {
+    val rawError = runCatching { e.response()?.errorBody()?.string().orEmpty() }.getOrDefault("")
+    return when (e.code()) {
+      401 -> {
+        _needsAuth.value = true
+        "Sesi izin Google Sheets kedaluwarsa. Hubungkan ulang akun."
+      }
+      403 -> {
+        if (rawError.contains("has not been used in project", ignoreCase = true) ||
+          rawError.contains("is disabled", ignoreCase = true)
+        ) {
+          "Google Sheets API belum diaktifkan di Google Cloud Console project Anda (Error 403)."
+        } else {
+          "Akses ke Spreadsheet ditolak (Error 403). Pastikan akun Google ini memiliki izin Edit pada Sheet."
+        }
+      }
+      404 -> "Spreadsheet ID tidak ditemukan (Error 404). Periksa kembali ID atau URL Google Sheet."
+      else -> "Gagal sinkronisasi Google Sheets (HTTP ${e.code()})."
     }
   }
 

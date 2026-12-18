@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.PosRepository
 import com.example.data.SyncActionOutcome
 import com.example.data.local.PosSettings
+import com.example.data.local.SheetSyncMode
 import com.example.data.remote.AuthCheckResult
 import com.example.model.CartItem
 import com.example.model.MenuItem
@@ -24,8 +25,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 enum class PosTab(val label: String) {
@@ -189,6 +192,19 @@ class PosViewModel(application: Application) : AndroidViewModel(application) {
             repository.syncNow(manual = false)
           }
         }
+    }
+
+    // 5-second background retry loop in APPS_SCRIPT mode matching HTML's setInterval(..., 5000)
+    viewModelScope.launch {
+      while (isActive) {
+        delay(5_000L)
+        if (repository.isOnline.value && repository.hasPendingWork()) {
+          val mode = repository.settingsFlow.first().syncMode
+          if (mode == SheetSyncMode.APPS_SCRIPT) {
+            repository.syncNow(manual = false)
+          }
+        }
+      }
     }
   }
 
@@ -454,6 +470,31 @@ class PosViewModel(application: Application) : AndroidViewModel(application) {
 
   fun setSheetConfigDialogVisible(visible: Boolean) {
     _draft.update { it.copy(showSheetConfigDialog = visible) }
+  }
+
+  fun setSyncMode(mode: SheetSyncMode) {
+    viewModelScope.launch {
+      repository.updateSyncMode(mode)
+      if (mode == SheetSyncMode.APPS_SCRIPT && repository.isOnline.value) {
+        repository.syncNow(manual = false)
+      }
+    }
+  }
+
+  fun saveAppsScriptConfig(webAppUrl: String, spreadsheetIdRaw: String) {
+    viewModelScope.launch {
+      repository.updateWebAppUrl(webAppUrl)
+      repository.updateSpreadsheetId(spreadsheetIdRaw)
+      emitToast("Konfigurasi Google Sheet disimpan.")
+    }
+  }
+
+  fun saveAndSyncAppsScript(webAppUrl: String, spreadsheetIdRaw: String) {
+    viewModelScope.launch {
+      repository.updateWebAppUrl(webAppUrl)
+      repository.updateSpreadsheetId(spreadsheetIdRaw)
+      handleSyncOutcome(repository.syncNow(manual = true))
+    }
   }
 
   fun saveSpreadsheetId(rawInput: String) {

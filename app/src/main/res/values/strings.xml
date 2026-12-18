@@ -10,5 +10,6 @@
     <string name="nav_menu">Menu</string>
     <string name="search_placeholder">Cari seblak, topping, mie ayam, minuman...</string>
     <string name="default_spreadsheet_id">11cihCbYEd_CaLkYooc6ofSB7J6GyM78HkFuEJdz4QLM</string>
+    <string name="default_webapp_url">https://script.google.com/macros/s/AKfycbxt32mxxjt9ftJBLLk8-TtH3c37_WP0SucmYRxi3EvadTLUsbOc_RNEgDH8htbnhj6V/exec</string>
     <string name="oauth_client_id">104362604732-i13celjekspsr4bt7i5e49cvagqqp8um.apps.googleusercontent.com</string>
 </resources>

@@ -15,7 +15,14 @@ import kotlinx.coroutines.flow.map
 
 private val Context.posDataStore: DataStore<Preferences> by preferencesDataStore(name = "seblak_pos_prefs")
 
+enum class SheetSyncMode {
+  APPS_SCRIPT,
+  SHEETS_API,
+}
+
 data class PosSettings(
+  val syncMode: SheetSyncMode,
+  val webAppUrl: String,
   val spreadsheetId: String,
   val connectedEmail: String?,
   val stockSyncPending: Boolean,
@@ -26,8 +33,11 @@ data class PosSettings(
 
 class PosPreferences(private val context: Context) {
   private val defaultSpreadsheetId = context.getString(R.string.default_spreadsheet_id)
+  private val defaultWebAppUrl = context.getString(R.string.default_webapp_url)
 
   private object Keys {
+    val SYNC_MODE = stringPreferencesKey("sync_mode")
+    val WEBAPP_URL = stringPreferencesKey("webapp_url")
     val SPREADSHEET_ID = stringPreferencesKey("spreadsheet_id")
     val CONNECTED_EMAIL = stringPreferencesKey("connected_email")
     val STOCK_SYNC_PENDING = booleanPreferencesKey("stock_sync_pending")
@@ -38,7 +48,11 @@ class PosPreferences(private val context: Context) {
 
   val settingsFlow: Flow<PosSettings> =
     context.posDataStore.data.map { prefs ->
+      val modeRaw = prefs[Keys.SYNC_MODE]
+      val mode = SheetSyncMode.entries.firstOrNull { it.name == modeRaw } ?: SheetSyncMode.APPS_SCRIPT
       PosSettings(
+        syncMode = mode,
+        webAppUrl = prefs[Keys.WEBAPP_URL]?.takeIf { it.isNotBlank() } ?: defaultWebAppUrl,
         spreadsheetId = prefs[Keys.SPREADSHEET_ID]?.takeIf { it.isNotBlank() } ?: defaultSpreadsheetId,
         connectedEmail = prefs[Keys.CONNECTED_EMAIL]?.takeIf { it.isNotBlank() },
         stockSyncPending = prefs[Keys.STOCK_SYNC_PENDING] ?: false,
@@ -49,6 +63,18 @@ class PosPreferences(private val context: Context) {
     }
 
   suspend fun getSettings(): PosSettings = settingsFlow.first()
+
+  suspend fun setSyncMode(mode: SheetSyncMode) {
+    context.posDataStore.edit { prefs -> prefs[Keys.SYNC_MODE] = mode.name }
+  }
+
+  suspend fun setWebAppUrl(url: String) {
+    context.posDataStore.edit { prefs ->
+      val trimmed = url.trim()
+      if (trimmed.isBlank()) prefs.remove(Keys.WEBAPP_URL)
+      else prefs[Keys.WEBAPP_URL] = trimmed
+    }
+  }
 
   suspend fun setSpreadsheetId(id: String) {
     context.posDataStore.edit { prefs -> prefs[Keys.SPREADSHEET_ID] = id.trim() }
