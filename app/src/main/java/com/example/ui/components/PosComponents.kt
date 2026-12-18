@@ -1003,9 +1003,11 @@ fun GoogleSheetsConfigDialog(
   settings: PosSettings?,
   spreadsheetTitle: String?,
   syncStatus: SyncStatus,
+  menuPullNeedsSetup: Boolean,
   onSelectSyncMode: (SheetSyncMode) -> Unit,
   onSaveAppsScriptConfig: (webAppUrl: String, spreadsheetId: String) -> Unit,
   onSaveAndSyncAppsScript: (webAppUrl: String, spreadsheetId: String) -> Unit,
+  onCopyTwoWayAppsScript: () -> Unit,
   onSaveSpreadsheetId: (String) -> Unit,
   onConnectAccount: () -> Unit,
   onSyncNow: () -> Unit,
@@ -1186,6 +1188,35 @@ fun GoogleSheetsConfigDialog(
         )
 
         if (activeMode == SheetSyncMode.APPS_SCRIPT) {
+          if (menuPullNeedsSetup) {
+            Surface(
+              shape = MaterialTheme.shapes.small,
+              color = Color(0xFFFFFBEB),
+              border = BorderStroke(1.dp, AmberGold),
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                Text(
+                  text = "Agar harga/menu & stok otomatis turun ke semua HP, perbarui kode Apps Script (Code.gs) di Google Sheet Anda dengan kode 2-arah (mendukung GET_MENU_STOCKS) lalu Deploy ulang (Access: Anyone).",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = Color(0xFF78350F),
+                )
+                OutlinedButton(
+                  onClick = onCopyTwoWayAppsScript,
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("copy_two_way_apps_script_button"),
+                ) {
+                  Text("Salin Kode Apps Script 2-Arah", fontWeight = FontWeight.SemiBold)
+                }
+              }
+            }
+          }
+
           Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1210,6 +1241,31 @@ fun GoogleSheetsConfigDialog(
               Icon(Icons.Filled.CloudSync, contentDescription = null, modifier = Modifier.size(18.dp))
               Spacer(modifier = Modifier.width(6.dp))
               Text("Sinkronkan")
+            }
+          }
+
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            OutlinedButton(
+              onClick = onPullMenus,
+              modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp)
+                .testTag("pull_menus_button"),
+            ) {
+              Text("Tarik Menu dari Sheet")
+            }
+            if (!menuPullNeedsSetup) {
+              TextButton(
+                onClick = onCopyTwoWayAppsScript,
+                modifier = Modifier
+                  .heightIn(min = 48.dp)
+                  .testTag("copy_two_way_apps_script_button"),
+              ) {
+                Text("Salin Code.gs")
+              }
             }
           }
         } else {

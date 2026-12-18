@@ -59,6 +59,7 @@ data class PosUiState(
   val syncStatus: SyncStatus = SyncStatus.Pending(0),
   val settings: PosSettings? = null,
   val spreadsheetTitle: String? = null,
+  val menuPullNeedsSetup: Boolean = false,
   val receiptTransaction: PosTransaction? = null,
   val showCartSheet: Boolean = false,
   val showSheetConfigDialog: Boolean = false,
@@ -125,13 +126,18 @@ class PosViewModel(application: Application) : AndroidViewModel(application) {
   )
 
   private val coreDataFlow = combine(
-    repository.menusFlow,
-    repository.transactionsFlow,
-    repository.syncStatusFlow,
-    repository.settingsFlow,
-    repository.spreadsheetTitle,
-  ) { menus, txs, syncStatus, settings, title ->
-    CoreData(menus, txs, syncStatus, settings, title)
+    combine(
+      repository.menusFlow,
+      repository.transactionsFlow,
+      repository.syncStatusFlow,
+      repository.settingsFlow,
+      repository.spreadsheetTitle,
+    ) { menus, txs, syncStatus, settings, title ->
+      CoreData(menus, txs, syncStatus, settings, title, false)
+    },
+    repository.menuPullNeedsSetup,
+  ) { core, needsSetup ->
+    core.copy(menuPullNeedsSetup = needsSetup)
   }
 
   private data class CoreData(
@@ -140,6 +146,7 @@ class PosViewModel(application: Application) : AndroidViewModel(application) {
     val syncStatus: SyncStatus,
     val settings: PosSettings,
     val spreadsheetTitle: String?,
+    val menuPullNeedsSetup: Boolean,
   )
 
   val uiState: StateFlow<PosUiState> =
@@ -161,6 +168,7 @@ class PosViewModel(application: Application) : AndroidViewModel(application) {
         syncStatus = core.syncStatus,
         settings = core.settings,
         spreadsheetTitle = core.spreadsheetTitle,
+        menuPullNeedsSetup = core.menuPullNeedsSetup,
         receiptTransaction = draft.receiptTransaction,
         showCartSheet = draft.showCartSheet,
         showSheetConfigDialog = draft.showSheetConfigDialog,
@@ -176,7 +184,31 @@ class PosViewModel(application: Application) : AndroidViewModel(application) {
     viewModelScope.launch {
       repository.ensureInitialMenus()
       if (repository.isOnline.value) {
-        repository.syncNow(manual = false)
+        if (repository.hasPendingWork()) {
+          repository.syncNow(manual = false)
+        } else {
+          repository.pullMenusIfChanged()
+        }
+      }
+    }
+
+    // Keep any open cart synced with live menu updates (local or pulled from another device)
+    viewModelScope.launch {
+      repository.menusFlow.collect { latestMenus ->
+        val byId = latestMenus.associateBy { it.id }
+        _draft.update { state ->
+          if (state.cart.isEmpty()) return@update state
+          val updatedCart = state.cart.mapNotNull { cartItem ->
+            val live = byId[cartItem.id] ?: return@mapNotNull null
+            cartItem.copy(
+              name = live.name,
+              category = live.category,
+              price = live.price,
+              costPrice = live.costPrice,
+            )
+          }
+          if (updatedCart == state.cart) state else state.copy(cart = updatedCart)
+        }
       }
     }
 
@@ -203,6 +235,16 @@ class PosViewModel(application: Application) : AndroidViewModel(application) {
           if (mode == SheetSyncMode.APPS_SCRIPT) {
             repository.syncNow(manual = false)
           }
+        }
+      }
+    }
+
+    // Periodic 15-second auto-pull so price/menu/stock edits on any device propagate automatically
+    viewModelScope.launch {
+      while (isActive) {
+        delay(15_000L)
+        if (repository.isOnline.value) {
+          repository.pullMenusIfChanged()
         }
       }
     }

@@ -166,13 +166,18 @@ fun MenuManageScreen(
             text = buildString {
               if (isAppsScript) {
                 append("Mode: Apps Script Web App (Langsung Aktif)")
+                if (state.menuPullNeedsSetup) {
+                  append("\nSync menu antar HP: Perlu update Code.gs (buka Atur Sheet)")
+                } else {
+                  append("\nSync menu & stok antar HP: Aktif otomatis")
+                }
               } else {
                 append("Akun: ${state.settings?.connectedEmail ?: "Belum dihubungkan"}")
               }
               append("\nSheet ID: ${state.settings?.spreadsheetId.orEmpty()}")
             },
             style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            color = if (isAppsScript && state.menuPullNeedsSetup) ChiliDark else MaterialTheme.colorScheme.onSurfaceVariant,
           )
           Row(
             modifier = Modifier.fillMaxWidth(),

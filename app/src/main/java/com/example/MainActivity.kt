@@ -1,5 +1,8 @@
 package com.example
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -46,6 +49,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.data.remote.AppsScriptSyncClient
 import com.example.ui.PosTab
 import com.example.ui.PosUiEvent
 import com.example.ui.PosViewModel
@@ -300,9 +304,15 @@ fun SeblakPosApp(viewModel: PosViewModel = viewModel()) {
       settings = state.settings,
       spreadsheetTitle = state.spreadsheetTitle,
       syncStatus = state.syncStatus,
+      menuPullNeedsSetup = state.menuPullNeedsSetup,
       onSelectSyncMode = viewModel::setSyncMode,
       onSaveAppsScriptConfig = viewModel::saveAppsScriptConfig,
       onSaveAndSyncAppsScript = viewModel::saveAndSyncAppsScript,
+      onCopyTwoWayAppsScript = {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("Apps Script 2-Arah", AppsScriptSyncClient.TWO_WAY_APPS_SCRIPT_CODE_GS))
+        viewModel.notifyMessage("Kode Apps Script 2-arah disalin ke clipboard!")
+      },
       onSaveSpreadsheetId = viewModel::saveSpreadsheetId,
       onConnectAccount = viewModel::connectGoogleSheetsAndSync,
       onSyncNow = viewModel::syncManual,

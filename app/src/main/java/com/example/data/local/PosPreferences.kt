@@ -7,8 +7,12 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.R
+import com.squareup.moshi.Moshi
+import com.squareup.moshi.Types
+import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -26,14 +30,23 @@ data class PosSettings(
   val spreadsheetId: String,
   val connectedEmail: String?,
   val stockSyncPending: Boolean,
+  val dirtyMenuIds: Set<String>,
+  val deletedMenuIds: Set<String>,
+  val stockDeltas: Map<String, Int>,
   val lastSyncedAt: Long?,
   val lastSyncError: String?,
   val initialMenusSeeded: Boolean,
 )
 
-class PosPreferences(private val context: Context) {
+class PosPreferences(
+  private val context: Context,
+  moshi: Moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build(),
+) {
   private val defaultSpreadsheetId = context.getString(R.string.default_spreadsheet_id)
   private val defaultWebAppUrl = context.getString(R.string.default_webapp_url)
+  private val deltaMapAdapter = moshi.adapter<Map<String, Int>>(
+    Types.newParameterizedType(Map::class.java, String::class.java, Integer::class.javaObjectType)
+  )
 
   private object Keys {
     val SYNC_MODE = stringPreferencesKey("sync_mode")
@@ -41,6 +54,9 @@ class PosPreferences(private val context: Context) {
     val SPREADSHEET_ID = stringPreferencesKey("spreadsheet_id")
     val CONNECTED_EMAIL = stringPreferencesKey("connected_email")
     val STOCK_SYNC_PENDING = booleanPreferencesKey("stock_sync_pending")
+    val DIRTY_MENU_IDS = stringSetPreferencesKey("dirty_menu_ids")
+    val DELETED_MENU_IDS = stringSetPreferencesKey("deleted_menu_ids")
+    val STOCK_DELTAS_JSON = stringPreferencesKey("stock_deltas_json")
     val LAST_SYNCED_AT = longPreferencesKey("last_synced_at")
     val LAST_SYNC_ERROR = stringPreferencesKey("last_sync_error")
     val INITIAL_MENUS_SEEDED = booleanPreferencesKey("initial_menus_seeded")
@@ -56,11 +72,19 @@ class PosPreferences(private val context: Context) {
         spreadsheetId = prefs[Keys.SPREADSHEET_ID]?.takeIf { it.isNotBlank() } ?: defaultSpreadsheetId,
         connectedEmail = prefs[Keys.CONNECTED_EMAIL]?.takeIf { it.isNotBlank() },
         stockSyncPending = prefs[Keys.STOCK_SYNC_PENDING] ?: false,
+        dirtyMenuIds = prefs[Keys.DIRTY_MENU_IDS].orEmpty(),
+        deletedMenuIds = prefs[Keys.DELETED_MENU_IDS].orEmpty(),
+        stockDeltas = parseDeltas(prefs[Keys.STOCK_DELTAS_JSON]),
         lastSyncedAt = prefs[Keys.LAST_SYNCED_AT],
         lastSyncError = prefs[Keys.LAST_SYNC_ERROR],
         initialMenusSeeded = prefs[Keys.INITIAL_MENUS_SEEDED] ?: false,
       )
     }
+
+  private fun parseDeltas(raw: String?): Map<String, Int> {
+    if (raw.isNullOrBlank()) return emptyMap()
+    return runCatching { deltaMapAdapter.fromJson(raw).orEmpty() }.getOrDefault(emptyMap())
+  }
 
   suspend fun getSettings(): PosSettings = settingsFlow.first()
 
@@ -89,6 +113,73 @@ class PosPreferences(private val context: Context) {
 
   suspend fun setStockSyncPending(pending: Boolean) {
     context.posDataStore.edit { prefs -> prefs[Keys.STOCK_SYNC_PENDING] = pending }
+  }
+
+  suspend fun markMenuEdited(menuId: String) {
+    context.posDataStore.edit { prefs ->
+      val dirty = prefs[Keys.DIRTY_MENU_IDS].orEmpty().toMutableSet()
+      dirty.add(menuId)
+      prefs[Keys.DIRTY_MENU_IDS] = dirty
+
+      val deleted = prefs[Keys.DELETED_MENU_IDS].orEmpty().toMutableSet()
+      if (deleted.remove(menuId)) {
+        prefs[Keys.DELETED_MENU_IDS] = deleted
+      }
+
+      val deltas = parseDeltas(prefs[Keys.STOCK_DELTAS_JSON]).toMutableMap()
+      if (deltas.remove(menuId) != null) {
+        if (deltas.isEmpty()) prefs.remove(Keys.STOCK_DELTAS_JSON)
+        else prefs[Keys.STOCK_DELTAS_JSON] = deltaMapAdapter.toJson(deltas)
+      }
+
+      prefs[Keys.STOCK_SYNC_PENDING] = true
+    }
+  }
+
+  suspend fun markMenuDeleted(menuId: String) {
+    context.posDataStore.edit { prefs ->
+      val dirty = prefs[Keys.DIRTY_MENU_IDS].orEmpty().toMutableSet()
+      if (dirty.remove(menuId)) {
+        prefs[Keys.DIRTY_MENU_IDS] = dirty
+      }
+
+      val deleted = prefs[Keys.DELETED_MENU_IDS].orEmpty().toMutableSet()
+      deleted.add(menuId)
+      prefs[Keys.DELETED_MENU_IDS] = deleted
+
+      val deltas = parseDeltas(prefs[Keys.STOCK_DELTAS_JSON]).toMutableMap()
+      if (deltas.remove(menuId) != null) {
+        if (deltas.isEmpty()) prefs.remove(Keys.STOCK_DELTAS_JSON)
+        else prefs[Keys.STOCK_DELTAS_JSON] = deltaMapAdapter.toJson(deltas)
+      }
+
+      prefs[Keys.STOCK_SYNC_PENDING] = true
+    }
+  }
+
+  suspend fun recordStockDeltas(deductions: Map<String, Int>) {
+    if (deductions.isEmpty()) return
+    context.posDataStore.edit { prefs ->
+      val dirty = prefs[Keys.DIRTY_MENU_IDS].orEmpty()
+      val deltas = parseDeltas(prefs[Keys.STOCK_DELTAS_JSON]).toMutableMap()
+      deductions.forEach { (id, qty) ->
+        if (qty > 0 && id !in dirty) {
+          deltas[id] = (deltas[id] ?: 0) + qty
+        }
+      }
+      if (deltas.isEmpty()) prefs.remove(Keys.STOCK_DELTAS_JSON)
+      else prefs[Keys.STOCK_DELTAS_JSON] = deltaMapAdapter.toJson(deltas)
+      prefs[Keys.STOCK_SYNC_PENDING] = true
+    }
+  }
+
+  suspend fun clearPendingMenuSync() {
+    context.posDataStore.edit { prefs ->
+      prefs[Keys.STOCK_SYNC_PENDING] = false
+      prefs.remove(Keys.DIRTY_MENU_IDS)
+      prefs.remove(Keys.DELETED_MENU_IDS)
+      prefs.remove(Keys.STOCK_DELTAS_JSON)
+    }
   }
 
   suspend fun markSyncSuccess(timestampMillis: Long) {

@@ -17,6 +17,7 @@ import com.example.data.remote.BatchUpdateRequestItem
 import com.example.data.remote.BatchUpdateSpreadsheetRequest
 import com.example.data.remote.GoogleSheetsApiService
 import com.example.data.remote.GoogleSheetsAuthManager
+import com.example.data.remote.RemoteMenuFetchResult
 import com.example.data.remote.ValueRangeDto
 import com.example.model.CartItem
 import com.example.model.MenuItem
@@ -55,7 +56,7 @@ class PosRepository(context: Context) {
   val moshi: Moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
 
   private val dao: PosDao = PosDatabase.getInstance(appContext).posDao()
-  private val preferences = PosPreferences(appContext)
+  private val preferences = PosPreferences(appContext, moshi)
   private val authManager = GoogleSheetsAuthManager(appContext)
   private val sheetsApi = GoogleSheetsApiService.create(moshi)
   private val appsScriptClient = AppsScriptSyncClient(moshi)
@@ -66,8 +67,10 @@ class PosRepository(context: Context) {
 
   private val _isSyncing = MutableStateFlow(false)
   private val _needsAuth = MutableStateFlow(false)
+  private val _menuPullNeedsSetup = MutableStateFlow(false)
   private val _spreadsheetTitle = MutableStateFlow<String?>(null)
   val spreadsheetTitle: StateFlow<String?> = _spreadsheetTitle.asStateFlow()
+  val menuPullNeedsSetup: StateFlow<Boolean> = _menuPullNeedsSetup.asStateFlow()
 
   val isOnline: StateFlow<Boolean> = networkMonitor.isOnline
   val settingsFlow: Flow<PosSettings> = preferences.settingsFlow
@@ -108,7 +111,6 @@ class PosRepository(context: Context) {
       }
       dao.upsertMenus(entities)
       preferences.setInitialMenusSeeded(true)
-      preferences.setStockSyncPending(true)
     }
   }
 
@@ -124,7 +126,7 @@ class PosRepository(context: Context) {
     val dateFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
     val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
     val idDateFmt = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
-    val txId = "SRP-${idDateFmt.format(now)}-${UUID.randomUUID().toString().take(4).uppercase(Locale.US)}"
+    val txId = "SRP-${idDateFmt.format(now)}-${UUID.randomUUID().toString().take(6).uppercase(Locale.US)}"
 
     val currentMenus = dao.getAllMenusOnce().associateBy { it.id }
     val txItems = cartItems.map { cartItem ->
@@ -166,6 +168,7 @@ class PosRepository(context: Context) {
 
     menuMutex.withLock {
       val updatedMenus = mutableListOf<MenuEntity>()
+      val stockDeductions = linkedMapOf<String, Int>()
       val freshMenus = dao.getAllMenusOnce().associateBy { it.id }
       cartItems.forEach { cartItem ->
         val menu = freshMenus[cartItem.id] ?: return@forEach
@@ -173,19 +176,16 @@ class PosRepository(context: Context) {
         if (currentStock != null) {
           val nextStock = (currentStock - cartItem.qty).coerceAtLeast(0)
           updatedMenus += menu.copy(stock = nextStock, available = nextStock > 0)
+          stockDeductions[cartItem.id] = (stockDeductions[cartItem.id] ?: 0) + cartItem.qty
         }
       }
       if (updatedMenus.isNotEmpty()) {
         dao.upsertMenus(updatedMenus)
+        stockRevision.incrementAndGet()
+        preferences.recordStockDeltas(stockDeductions)
       }
-      markMenuSyncPending()
     }
     return tx
-  }
-
-  private suspend fun markMenuSyncPending() {
-    stockRevision.incrementAndGet()
-    preferences.setStockSyncPending(true)
   }
 
   suspend fun addMenu(
@@ -208,7 +208,8 @@ class PosRepository(context: Context) {
         available = stock?.let { it > 0 } ?: true,
       )
       dao.upsertMenu(MenuEntity.fromDomain(item, sortOrder = nextOrder))
-      markMenuSyncPending()
+      stockRevision.incrementAndGet()
+      preferences.markMenuEdited(item.id)
     }
   }
 
@@ -229,7 +230,8 @@ class PosRepository(context: Context) {
         stock = normalizedStock,
         available = normalizedAvailable,
       )
-      markMenuSyncPending()
+      stockRevision.incrementAndGet()
+      preferences.markMenuEdited(id)
     }
   }
 
@@ -237,7 +239,8 @@ class PosRepository(context: Context) {
     menuMutex.withLock {
       val existing = dao.getAllMenusOnce().find { it.id == id } ?: return
       dao.upsertMenu(existing.copy(price = price.coerceAtLeast(0L)))
-      markMenuSyncPending()
+      stockRevision.incrementAndGet()
+      preferences.markMenuEdited(id)
     }
   }
 
@@ -245,7 +248,8 @@ class PosRepository(context: Context) {
     menuMutex.withLock {
       val existing = dao.getAllMenusOnce().find { it.id == id } ?: return
       dao.upsertMenu(existing.copy(costPrice = costPrice.coerceAtLeast(0L)))
-      markMenuSyncPending()
+      stockRevision.incrementAndGet()
+      preferences.markMenuEdited(id)
     }
   }
 
@@ -254,7 +258,8 @@ class PosRepository(context: Context) {
       val existing = dao.getAllMenusOnce().find { it.id == id } ?: return
       val nextAvailable = if (stock == null) existing.available else stock > 0
       dao.upsertMenu(existing.copy(stock = stock?.coerceAtLeast(0), available = nextAvailable))
-      markMenuSyncPending()
+      stockRevision.incrementAndGet()
+      preferences.markMenuEdited(id)
     }
   }
 
@@ -262,14 +267,16 @@ class PosRepository(context: Context) {
     menuMutex.withLock {
       val existing = dao.getAllMenusOnce().find { it.id == id } ?: return
       dao.upsertMenu(existing.copy(available = !existing.available))
-      markMenuSyncPending()
+      stockRevision.incrementAndGet()
+      preferences.markMenuEdited(id)
     }
   }
 
   suspend fun deleteMenu(id: String) {
     menuMutex.withLock {
       dao.deleteMenuById(id)
-      markMenuSyncPending()
+      stockRevision.incrementAndGet()
+      preferences.markMenuDeleted(id)
     }
   }
 
@@ -288,6 +295,7 @@ class PosRepository(context: Context) {
   suspend fun updateWebAppUrl(rawUrl: String) {
     preferences.setWebAppUrl(rawUrl)
     preferences.setLastSyncError(null)
+    _menuPullNeedsSetup.value = false
   }
 
   suspend fun updateSpreadsheetId(rawInput: String) {
@@ -296,12 +304,17 @@ class PosRepository(context: Context) {
       preferences.setSpreadsheetId(extracted)
       preferences.setLastSyncError(null)
       _spreadsheetTitle.value = null
+      _menuPullNeedsSetup.value = false
     }
   }
 
   suspend fun hasPendingWork(): Boolean {
     val settings = preferences.getSettings()
-    return settings.stockSyncPending || dao.getUnsyncedTransactions().isNotEmpty()
+    return settings.stockSyncPending ||
+      settings.dirtyMenuIds.isNotEmpty() ||
+      settings.deletedMenuIds.isNotEmpty() ||
+      settings.stockDeltas.isNotEmpty() ||
+      dao.getUnsyncedTransactions().isNotEmpty()
   }
 
   suspend fun requestInteractiveAuthorization(): AuthCheckResult {
@@ -366,8 +379,82 @@ class PosRepository(context: Context) {
     }
   }
 
+  /**
+   * Periodically pulls menu/price/stock changes from Google Sheet on all devices
+   * when there are no unsent local menu edits. Never touches transactions.
+   */
+  suspend fun pullMenusIfChanged() {
+    if (!networkMonitor.isOnline.value) return
+    if (syncMutex.isLocked) return
+
+    syncMutex.withLock {
+      val snapshot = menuMutex.withLock {
+        val settings = preferences.getSettings()
+        if (hasPendingMenuChanges(settings)) return@withLock null
+        Triple(
+          settings,
+          stockRevision.get(),
+          dao.getAllMenusOnce().map { it.toDomain() },
+        )
+      } ?: return@withLock
+
+      val (settings, revisionBeforeFetch, localMenus) = snapshot
+
+      if (settings.syncMode == SheetSyncMode.APPS_SCRIPT) {
+        when (val res = appsScriptClient.fetchMenuStocks(settings.webAppUrl, settings.spreadsheetId)) {
+          is RemoteMenuFetchResult.Success -> {
+            _menuPullNeedsSetup.value = false
+            val remoteMenus = res.menus
+            if (remoteMenus.isNotEmpty() && remoteMenus != localMenus) {
+              menuMutex.withLock {
+                val freshSettings = preferences.getSettings()
+                if (stockRevision.get() == revisionBeforeFetch && !hasPendingMenuChanges(freshSettings)) {
+                  dao.replaceAllMenus(
+                    remoteMenus.mapIndexed { idx, m -> MenuEntity.fromDomain(m, sortOrder = idx) }
+                  )
+                }
+              }
+            }
+          }
+          is RemoteMenuFetchResult.NeedsSetup -> {
+            _menuPullNeedsSetup.value = true
+          }
+          is RemoteMenuFetchResult.NetworkError -> Unit
+        }
+      } else {
+        // Silent Sheets API pull if already authorized (never prompt UI from background poll)
+        val auth = authManager.authorize()
+        if (auth is AuthCheckResult.Authorized) {
+          runCatching {
+            val bearer = "Bearer ${auth.accessToken}"
+            val response = sheetsApi.getValues(bearer, settings.spreadsheetId, "$TAB_STOK_MENU!A2:H")
+            val parsed = parseSheetValueRows(response.values.orEmpty())
+            if (parsed.isNotEmpty()) {
+              val domainRemote = parsed.map { it.toDomain() }
+              if (domainRemote != localMenus) {
+                menuMutex.withLock {
+                  val freshSettings = preferences.getSettings()
+                  if (stockRevision.get() == revisionBeforeFetch && !hasPendingMenuChanges(freshSettings)) {
+                    dao.replaceAllMenus(parsed)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private fun hasPendingMenuChanges(settings: PosSettings): Boolean =
+    settings.stockSyncPending ||
+      settings.dirtyMenuIds.isNotEmpty() ||
+      settings.deletedMenuIds.isNotEmpty() ||
+      settings.stockDeltas.isNotEmpty()
+
   private suspend fun syncViaAppsScript(settings: PosSettings, manual: Boolean): SyncActionOutcome {
     return try {
+      // 1. Transaction sync stays 100% unchanged
       var syncedTxCount = 0
       val unsyncedEntities = dao.getUnsyncedTransactions()
       if (unsyncedEntities.isNotEmpty()) {
@@ -383,19 +470,94 @@ class PosRepository(context: Context) {
         }
       }
 
+      // 2. Two-way pull-merge-push for Stok_Menu
       var syncedMenu = false
-      if (settings.stockSyncPending || manual) {
-        val revisionBeforeSend = stockRevision.get()
-        val allMenus = menuMutex.withLock { dao.getAllMenusOnce().map { it.toDomain() } }
-        appsScriptClient.syncMenuStocks(
-          webAppUrl = settings.webAppUrl,
-          spreadsheetId = settings.spreadsheetId,
-          menus = allMenus,
+      var pulledMenuOnly = false
+      val snapshot = menuMutex.withLock {
+        val latestSettings = preferences.getSettings()
+        val hasPending = hasPendingMenuChanges(latestSettings)
+        val revision = stockRevision.get()
+        val localMenus = dao.getAllMenusOnce().map { it.toDomain() }
+        Triple(latestSettings, hasPending, revision to localMenus)
+      }
+      val (latestSettings, hasPendingMenu, revAndLocal) = snapshot
+      val (revisionBeforeSend, localMenus) = revAndLocal
+
+      if (hasPendingMenu || manual) {
+        val fetchResult = appsScriptClient.fetchMenuStocks(
+          webAppUrl = latestSettings.webAppUrl,
+          spreadsheetId = latestSettings.spreadsheetId,
         )
-        if (stockRevision.get() == revisionBeforeSend) {
-          preferences.setStockSyncPending(false)
+
+        var menusToPush = localMenus
+        var shouldPushToSheet = hasPendingMenu
+
+        when (fetchResult) {
+          is RemoteMenuFetchResult.Success -> {
+            _menuPullNeedsSetup.value = false
+            val remoteMenus = fetchResult.menus
+            if (remoteMenus.isNotEmpty()) {
+              if (!hasPendingMenu) {
+                // Manual "Sinkronkan" with no local menu edits: adopt remote Sheet menu updates
+                if (remoteMenus != localMenus) {
+                  menuMutex.withLock {
+                    if (stockRevision.get() == revisionBeforeSend) {
+                      dao.replaceAllMenus(
+                        remoteMenus.mapIndexed { idx, m -> MenuEntity.fromDomain(m, sortOrder = idx) }
+                      )
+                    }
+                  }
+                  pulledMenuOnly = true
+                }
+                menusToPush = remoteMenus
+                shouldPushToSheet = false
+              } else {
+                // Merge remote updates from other devices with our dirty edits/deletions/stock deltas
+                menusToPush = mergeRemoteAndLocalMenus(
+                  remoteMenus = remoteMenus,
+                  localMenus = localMenus,
+                  dirtyIds = latestSettings.dirtyMenuIds,
+                  deletedIds = latestSettings.deletedMenuIds,
+                  stockDeltas = latestSettings.stockDeltas,
+                )
+                if (menusToPush != localMenus) {
+                  menuMutex.withLock {
+                    if (stockRevision.get() == revisionBeforeSend) {
+                      dao.replaceAllMenus(
+                        menusToPush.mapIndexed { idx, m -> MenuEntity.fromDomain(m, sortOrder = idx) }
+                      )
+                    }
+                  }
+                }
+                shouldPushToSheet = true
+              }
+            } else {
+              // Sheet Stok_Menu is empty -> populate it from local menus
+              shouldPushToSheet = true
+            }
+          }
+          is RemoteMenuFetchResult.NeedsSetup -> {
+            _menuPullNeedsSetup.value = true
+            shouldPushToSheet = hasPendingMenu || manual
+          }
+          is RemoteMenuFetchResult.NetworkError -> {
+            shouldPushToSheet = hasPendingMenu || manual
+          }
         }
-        syncedMenu = true
+
+        if (shouldPushToSheet) {
+          appsScriptClient.syncMenuStocks(
+            webAppUrl = latestSettings.webAppUrl,
+            spreadsheetId = latestSettings.spreadsheetId,
+            menus = menusToPush,
+          )
+          menuMutex.withLock {
+            if (stockRevision.get() == revisionBeforeSend) {
+              preferences.clearPendingMenuSync()
+            }
+          }
+          syncedMenu = true
+        }
       }
 
       preferences.markSyncSuccess(System.currentTimeMillis())
@@ -406,8 +568,10 @@ class PosRepository(context: Context) {
         syncedTxCount > 0 ->
           "$syncedTxCount transaksi tersinkron ke Google Sheet!"
         syncedMenu ->
-          "Stok menu berhasil diperbarui di tab Stok_Menu!"
-        else -> "Semua transaksi sudah tercatat di Google Sheet!"
+          "Daftar menu & stok tersinkron ke tab Stok_Menu!"
+        pulledMenuOnly ->
+          "Menu & stok diperbarui dari Google Sheet!"
+        else -> "Semua data sudah tersinkron dengan Google Sheet!"
       }
       SyncActionOutcome.Success(message)
     } catch (e: Exception) {
@@ -415,6 +579,44 @@ class PosRepository(context: Context) {
       preferences.setLastSyncError(msg)
       SyncActionOutcome.Error(msg)
     }
+  }
+
+  private fun mergeRemoteAndLocalMenus(
+    remoteMenus: List<MenuItem>,
+    localMenus: List<MenuItem>,
+    dirtyIds: Set<String>,
+    deletedIds: Set<String>,
+    stockDeltas: Map<String, Int>,
+  ): List<MenuItem> {
+    val localById = localMenus.associateBy { it.id }
+    val seenIds = mutableSetOf<String>()
+    val merged = mutableListOf<MenuItem>()
+
+    remoteMenus.forEach { remote ->
+      if (remote.id in deletedIds) {
+        seenIds += remote.id
+        return@forEach
+      }
+      seenIds += remote.id
+      val item = when {
+        remote.id in dirtyIds -> localById[remote.id] ?: remote
+        (stockDeltas[remote.id] ?: 0) > 0 -> {
+          val delta = stockDeltas[remote.id] ?: 0
+          val nextStock = remote.stock?.let { (it - delta).coerceAtLeast(0) }
+          val nextAvail = if (nextStock != null && nextStock == 0) false else remote.available
+          remote.copy(stock = nextStock, available = nextAvail)
+        }
+        else -> remote
+      }
+      merged += item
+    }
+
+    localMenus.forEach { local ->
+      if (local.id !in seenIds && local.id in dirtyIds && local.id !in deletedIds) {
+        merged += local
+      }
+    }
+    return merged
   }
 
   private suspend fun syncViaSheetsApi(
@@ -508,38 +710,96 @@ class PosRepository(context: Context) {
       }
 
       var syncedMenu = false
-      if (settings.stockSyncPending || manual) {
-        val revisionBeforeSend = stockRevision.get()
-        val allMenus = menuMutex.withLock { dao.getAllMenusOnce().map { it.toDomain() } }
-        val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
-        val rows = buildList {
-          add(MENU_HEADERS)
-          allMenus.forEach { m ->
-            add(
-              listOf(
-                m.id,
-                m.name,
-                m.category,
-                m.price.toString(),
-                m.costPrice.toString(),
-                m.stock?.toString() ?: "",
-                if (m.available) "Tersedia" else "Habis",
-                timestamp,
-              )
-            )
+      var pulledMenuOnly = false
+      val snapshot = menuMutex.withLock {
+        val latest = preferences.getSettings()
+        val hasPending = hasPendingMenuChanges(latest)
+        val rev = stockRevision.get()
+        val localMenus = dao.getAllMenusOnce().map { it.toDomain() }
+        Triple(latest, hasPending, rev to localMenus)
+      }
+      val (latestSettings, hasPendingMenu, revAndLocal) = snapshot
+      val (revisionBeforeSend, localMenus) = revAndLocal
+
+      if (hasPendingMenu || manual) {
+        val remoteRows = runCatching {
+          sheetsApi.getValues(bearer, spreadsheetId, "$TAB_STOK_MENU!A2:H").values.orEmpty()
+        }.getOrDefault(emptyList())
+        val remoteMenus = parseSheetValueRows(remoteRows).map { it.toDomain() }
+
+        val shouldPush = when {
+          remoteMenus.isEmpty() -> true
+          !hasPendingMenu -> {
+            if (remoteMenus != localMenus) {
+              menuMutex.withLock {
+                if (stockRevision.get() == revisionBeforeSend) {
+                  dao.replaceAllMenus(
+                    remoteMenus.mapIndexed { idx, m -> MenuEntity.fromDomain(m, sortOrder = idx) }
+                  )
+                }
+              }
+              pulledMenuOnly = true
+            }
+            false
           }
+          else -> true
         }
-        sheetsApi.clearValues(bearer, spreadsheetId, "$TAB_STOK_MENU!A2:H")
-        sheetsApi.updateValues(
-          bearerToken = bearer,
-          spreadsheetId = spreadsheetId,
-          range = "$TAB_STOK_MENU!A1:H${rows.size}",
-          body = ValueRangeDto(values = rows),
-        )
-        if (stockRevision.get() == revisionBeforeSend) {
-          preferences.setStockSyncPending(false)
+
+        if (shouldPush) {
+          val menusToPush = if (remoteMenus.isEmpty()) {
+            localMenus
+          } else {
+            mergeRemoteAndLocalMenus(
+              remoteMenus = remoteMenus,
+              localMenus = localMenus,
+              dirtyIds = latestSettings.dirtyMenuIds,
+              deletedIds = latestSettings.deletedMenuIds,
+              stockDeltas = latestSettings.stockDeltas,
+            ).also { merged ->
+              if (merged != localMenus) {
+                menuMutex.withLock {
+                  if (stockRevision.get() == revisionBeforeSend) {
+                    dao.replaceAllMenus(
+                      merged.mapIndexed { idx, m -> MenuEntity.fromDomain(m, sortOrder = idx) }
+                    )
+                  }
+                }
+              }
+            }
+          }
+
+          val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+          val rows = buildList {
+            add(MENU_HEADERS)
+            menusToPush.forEach { m ->
+              add(
+                listOf(
+                  m.id,
+                  m.name,
+                  m.category,
+                  m.price.toString(),
+                  m.costPrice.toString(),
+                  m.stock?.toString() ?: "",
+                  if (m.available) "Tersedia" else "Habis",
+                  timestamp,
+                )
+              )
+            }
+          }
+          sheetsApi.clearValues(bearer, spreadsheetId, "$TAB_STOK_MENU!A2:H")
+          sheetsApi.updateValues(
+            bearerToken = bearer,
+            spreadsheetId = spreadsheetId,
+            range = "$TAB_STOK_MENU!A1:H${rows.size}",
+            body = ValueRangeDto(values = rows),
+          )
+          menuMutex.withLock {
+            if (stockRevision.get() == revisionBeforeSend) {
+              preferences.clearPendingMenuSync()
+            }
+          }
+          syncedMenu = true
         }
-        syncedMenu = true
       }
 
       preferences.markSyncSuccess(System.currentTimeMillis())
@@ -551,6 +811,8 @@ class PosRepository(context: Context) {
           "$syncedTxCount transaksi tersinkron ke Google Sheets!"
         syncedMenu ->
           "Daftar menu & stok berhasil diperbarui di Google Sheets!"
+        pulledMenuOnly ->
+          "Daftar menu & stok diperbarui dari Google Sheets!"
         else -> "Semua data sudah tersinkron dengan Google Sheets."
       }
       SyncActionOutcome.Success(message)
@@ -572,6 +834,51 @@ class PosRepository(context: Context) {
     return syncMutex.withLock {
       _isSyncing.value = true
       try {
+        val settings = preferences.getSettings()
+        if (settings.syncMode == SheetSyncMode.APPS_SCRIPT && tokenOverride.isNullOrBlank()) {
+          return@withLock when (val res = appsScriptClient.fetchMenuStocks(settings.webAppUrl, settings.spreadsheetId)) {
+            is RemoteMenuFetchResult.Success -> {
+              _menuPullNeedsSetup.value = false
+              val remoteMenus = res.menus
+              if (remoteMenus.isEmpty()) {
+                SyncActionOutcome.Error("Tab Stok_Menu di Google Sheet masih kosong.")
+              } else {
+                menuMutex.withLock {
+                  val latest = preferences.getSettings()
+                  val merged = if (hasPendingMenuChanges(latest)) {
+                    val localMenus = dao.getAllMenusOnce().map { it.toDomain() }
+                    mergeRemoteAndLocalMenus(
+                      remoteMenus = remoteMenus,
+                      localMenus = localMenus,
+                      dirtyIds = latest.dirtyMenuIds,
+                      deletedIds = latest.deletedMenuIds,
+                      stockDeltas = latest.stockDeltas,
+                    )
+                  } else {
+                    remoteMenus
+                  }
+                  dao.replaceAllMenus(
+                    merged.mapIndexed { idx, m -> MenuEntity.fromDomain(m, sortOrder = idx) }
+                  )
+                  stockRevision.incrementAndGet()
+                  if (!hasPendingMenuChanges(latest)) {
+                    preferences.clearPendingMenuSync()
+                  }
+                }
+                preferences.markSyncSuccess(System.currentTimeMillis())
+                SyncActionOutcome.Success("${remoteMenus.size} menu berhasil diperbarui dari Google Sheet!")
+              }
+            }
+            is RemoteMenuFetchResult.NeedsSetup -> {
+              _menuPullNeedsSetup.value = true
+              SyncActionOutcome.Error(res.reason)
+            }
+            is RemoteMenuFetchResult.NetworkError -> {
+              SyncActionOutcome.Error(res.message)
+            }
+          }
+        }
+
         val token =
           if (!tokenOverride.isNullOrBlank()) tokenOverride
           else when (val auth = authManager.authorize()) {
@@ -587,7 +894,7 @@ class PosRepository(context: Context) {
           }
 
         val bearer = "Bearer $token"
-        val spreadsheetId = preferences.getSettings().spreadsheetId
+        val spreadsheetId = settings.spreadsheetId
         ensureSheetsAndHeaders(bearer, spreadsheetId)
 
         val response = sheetsApi.getValues(bearer, spreadsheetId, "$TAB_STOK_MENU!A2:H")
@@ -596,40 +903,16 @@ class PosRepository(context: Context) {
           return@withLock SyncActionOutcome.Error("Tab Stok_Menu di Google Sheets masih kosong.")
         }
 
-        val parsed = rows.mapIndexedNotNull { idx, cols ->
-          val name = cols.getOrNull(1)?.trim().orEmpty()
-          if (name.isBlank()) return@mapIndexedNotNull null
-          val id = cols.getOrNull(0)?.trim()?.takeIf { it.isNotBlank() }
-            ?: "sheet-${idx + 1}-${UUID.randomUUID().toString().take(4)}"
-          val category = cols.getOrNull(2)?.trim()?.takeIf { it.isNotBlank() } ?: "Menu Seblak Tambahan"
-          val price = CurrencyFormatter.parseSheetLong(cols.getOrNull(3)).coerceAtLeast(0L)
-          val costPrice = CurrencyFormatter.parseSheetLong(cols.getOrNull(4)).coerceAtLeast(0L)
-          val stockRaw = cols.getOrNull(5)?.trim().orEmpty()
-          val stock = if (stockRaw.isBlank()) null else stockRaw.toIntOrNull()?.coerceAtLeast(0)
-          val availRaw = cols.getOrNull(6)?.trim()?.lowercase(Locale.US).orEmpty()
-          val available = when {
-            availRaw in listOf("habis", "false", "0", "tidak") -> false
-            stock != null -> stock > 0
-            else -> true
-          }
-          MenuEntity(
-            id = id,
-            name = name,
-            category = category,
-            price = price,
-            costPrice = costPrice,
-            stock = stock,
-            available = available,
-            sortOrder = idx,
-          )
-        }
-
+        val parsed = parseSheetValueRows(rows)
         if (parsed.isEmpty()) {
           return@withLock SyncActionOutcome.Error("Tidak ada baris menu valid di tab Stok_Menu.")
         }
 
-        dao.replaceAllMenus(parsed)
-        preferences.setStockSyncPending(false)
+        menuMutex.withLock {
+          dao.replaceAllMenus(parsed)
+          stockRevision.incrementAndGet()
+          preferences.clearPendingMenuSync()
+        }
         preferences.markSyncSuccess(System.currentTimeMillis())
         SyncActionOutcome.Success("${parsed.size} menu berhasil dimuat dari Google Sheets!")
       } catch (e: HttpException) {
@@ -645,6 +928,35 @@ class PosRepository(context: Context) {
       }
     }
   }
+
+  private fun parseSheetValueRows(rows: List<List<String>>): List<MenuEntity> =
+    rows.mapIndexedNotNull { idx, cols ->
+      val name = cols.getOrNull(1)?.trim().orEmpty()
+      if (name.isBlank()) return@mapIndexedNotNull null
+      val id = cols.getOrNull(0)?.trim()?.takeIf { it.isNotBlank() }
+        ?: "sheet-${idx + 1}-${UUID.randomUUID().toString().take(4)}"
+      val category = cols.getOrNull(2)?.trim()?.takeIf { it.isNotBlank() } ?: "Menu Seblak Tambahan"
+      val price = CurrencyFormatter.parseSheetLong(cols.getOrNull(3)).coerceAtLeast(0L)
+      val costPrice = CurrencyFormatter.parseSheetLong(cols.getOrNull(4)).coerceAtLeast(0L)
+      val stockRaw = cols.getOrNull(5)?.trim().orEmpty()
+      val stock = if (stockRaw.isBlank()) null else stockRaw.toDoubleOrNull()?.toInt()?.coerceAtLeast(0)
+      val availRaw = cols.getOrNull(6)?.trim()?.lowercase(Locale.US).orEmpty()
+      val available = when {
+        availRaw in listOf("habis", "false", "0", "tidak") -> false
+        stock != null -> stock > 0
+        else -> true
+      }
+      MenuEntity(
+        id = id,
+        name = name,
+        category = category,
+        price = price,
+        costPrice = costPrice,
+        stock = stock,
+        available = available,
+        sortOrder = idx,
+      )
+    }
 
   private fun mapHttpException(e: HttpException): String {
     val rawError = runCatching { e.response()?.errorBody()?.string().orEmpty() }.getOrDefault("")
@@ -731,10 +1043,14 @@ class PosRepository(context: Context) {
       val payload = adapter.fromJson(json) ?: error("Format file backup tidak valid.")
       val menuEntities = payload.menus.mapIndexed { idx, m -> MenuEntity.fromDomain(m, sortOrder = idx) }
       val txEntities = payload.transactions.map { tx -> TransactionEntity.fromDomain(tx, moshi) }
-      dao.replaceAllMenus(menuEntities)
+      menuMutex.withLock {
+        dao.replaceAllMenus(menuEntities)
+        stockRevision.incrementAndGet()
+        preferences.clearPendingMenuSync()
+        menuEntities.forEach { preferences.markMenuEdited(it.id) }
+      }
       dao.replaceAllTransactions(txEntities)
       preferences.setInitialMenusSeeded(true)
-      preferences.setStockSyncPending(true)
       menuEntities.size to txEntities.size
     }
   }

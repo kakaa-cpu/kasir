@@ -6,7 +6,9 @@ import com.example.model.PosTransaction
 import com.example.model.TransactionItem
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -87,5 +89,63 @@ class AppsScriptSyncClientTest {
     assertTrue(json.contains("\"itemsSummary\":\"Sayap + Cilok (2x - kuah nyemek)\""))
     assertTrue(json.contains("\"paymentMethod\":\"Tunai\""))
     assertFalse(json.contains("createdAtMillis"))
+  }
+
+  @Test
+  fun parseMenusJsonResponse_handlesFlexibleAppsScriptTypes() {
+    val raw = """
+      {
+        "ok": true,
+        "menus": [
+          {
+            "id": "eko-1",
+            "name": "Sayap + Cilok",
+            "category": "Menu Seblak Ekonomis",
+            "price": 12000,
+            "costPrice": 7000,
+            "stock": "",
+            "available": true
+          },
+          {
+            "id": "tmb-1",
+            "name": "Krupuk Mawar",
+            "category": "Menu Seblak Tambahan",
+            "price": 3000,
+            "costPrice": 1500,
+            "stock": 0,
+            "available": "Habis"
+          }
+        ]
+      }
+    """.trimIndent()
+
+    val parsed = client.parseMenusJsonResponse(raw)!!
+    assertEquals(2, parsed.size)
+    assertEquals(12000L, parsed[0].price)
+    assertNull(parsed[0].stock)
+    assertTrue(parsed[0].available)
+    assertEquals(0, parsed[1].stock)
+    assertFalse(parsed[1].available)
+  }
+
+  @Test
+  fun parseStokMenuCsv_parsesValidRowsAndRejectsWrongTab() {
+    val validCsv = """
+      "ID Menu","Nama Menu","Kategori","Harga Jual (Rp)","Harga Modal (Rp)","Stok","Tersedia","Terakhir Diperbarui"
+      "eko-1","Sayap + Cilok","Menu Seblak Ekonomis","13000","7500","","Tersedia","2026-12-18 10:00:00"
+      "tmb-1","Kerupuk ""Spesial"", Pedas","Menu Seblak Tambahan","4000","2000","15","Habis","2026-12-18 10:00:00"
+    """.trimIndent()
+
+    val menus = client.parseStokMenuCsv(validCsv)!!
+    assertEquals(2, menus.size)
+    assertEquals(13000L, menus[0].price)
+    assertNull(menus[0].stock)
+    assertTrue(menus[0].available)
+    assertEquals("Kerupuk \"Spesial\", Pedas", menus[1].name)
+    assertEquals(15, menus[1].stock)
+    assertFalse(menus[1].available)
+
+    val wrongTabCsv = "\"ID Transaksi\",\"Tanggal\",\"Total\"\n\"SRP-1\",\"2026-12-18\",\"15000\""
+    assertNull(client.parseStokMenuCsv(wrongTabCsv))
   }
 }

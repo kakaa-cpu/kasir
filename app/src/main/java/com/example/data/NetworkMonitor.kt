@@ -28,8 +28,7 @@ class NetworkMonitor(context: Context) {
 
       override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
         _isOnline.value =
-          capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+          capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
       }
     }
 
