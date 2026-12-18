@@ -1,0 +1,14 @@
+<resources>
+    <string name="app_name">Seblak Kasir</string>
+    <string name="brand_title">Seblak Rok Péndék Tita Agustina</string>
+    <string name="brand_subtitle">Kasir POS Prasmanan</string>
+    <string name="owner_banner_heading">Seblak Rok Péndék — Hj. Tita Agustina Ilham</string>
+    <string name="owner_banner_quote">"Tanda-tanda orang munafik ada tiga: apabila berbicara ia berdusta, apabila berjanji ia mengingkari, dan apabila dipercaya ia berkhianat." HR. Bukhari No. 33 &amp; Muslim No. 59.</string>
+    <string name="owner_photo_desc">Foto Hj. Tita Agustina Ilham, Pemilik Seblak Rok Péndék</string>
+    <string name="nav_kasir">Kasir</string>
+    <string name="nav_riwayat">Riwayat</string>
+    <string name="nav_menu">Menu</string>
+    <string name="search_placeholder">Cari seblak, topping, mie ayam, minuman...</string>
+    <string name="default_spreadsheet_id">11cihCbYEd_CaLkYooc6ofSB7J6GyM78HkFuEJdz4QLM</string>
+    <string name="oauth_client_id">104362604732-i13celjekspsr4bt7i5e49cvagqqp8um.apps.googleusercontent.com</string>
+</resources>

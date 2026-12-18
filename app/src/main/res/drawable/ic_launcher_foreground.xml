@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Bold steaming spicy seblak bowl silhouette centered in 66dp safe zone -->
+    <!-- Bowl body -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M28,53 L80,53 C80,68.5 69.5,77 54,77 C38.5,77 28,68.5 28,53 Z" />
+    <!-- Bowl base foot -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M43,78 L65,78 C66.2,78 67,79 67,80.2 L67,81.5 C67,82.3 66.3,83 65.5,83 L42.5,83 C41.7,83 41,82.3 41,81.5 L41,80.2 C41,79 41.8,78 43,78 Z" />
+    <!-- Rim highlight -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M26,48.5 C26,47.1 27.1,46 28.5,46 L79.5,46 C80.9,46 82,47.1 82,48.5 C82,49.9 80.9,51 79.5,51 L28.5,51 C27.1,51 26,49.9 26,48.5 Z" />
+    <!-- Chili pepper / spicy flame rising from bowl -->
+    <path
+        android:fillColor="#FDE047"
+        android:pathData="M54,24 C54,24 63,31 61,39.5 C59.8,44.2 55.5,45 54,45 C52.5,45 48.2,44.2 47,39.5 C45,31 54,24 54,24 Z" />
+    <!-- Left steam curl -->
+    <path
+        android:fillColor="#FDE047"
+        android:pathData="M39,30 C37,33 37,36.5 39,39.5 C40.2,41.3 42.5,41.3 42.8,39.2 C43,37.4 41.3,35.6 41.5,33.2 C41.7,31.2 40.3,29 39,30 Z" />
+    <!-- Right steam curl -->
+    <path
+        android:fillColor="#FDE047"
+        android:pathData="M69,30 C71,33 71,36.5 69,39.5 C67.8,41.3 65.5,41.3 65.2,39.2 C65,37.4 66.7,35.6 66.5,33.2 C66.3,31.2 67.7,29 69,30 Z" />
+</vector>
