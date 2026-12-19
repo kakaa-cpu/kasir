@@ -84,4 +84,44 @@ class ComboMenuHelperTest {
     assertNull(deductions["eko-1"]) // derived combo, not deducted directly
     assertNull(deductions["rem-2"]) // derived combo, not deducted directly
   }
+
+  @Test
+  fun mieAyamVariants_followPairedTambahanStockAndDeductComponents() {
+    val menusWithMie = listOf(
+      MenuItem(id = "mie-1", name = "Mi ayam biasa", category = ComboMenuHelper.CATEGORY_MIE_AYAM, price = 10000L),
+      MenuItem(id = "mie-2", name = "Mie ayam ceker", category = ComboMenuHelper.CATEGORY_MIE_AYAM, price = 12000L),
+      MenuItem(id = "mie-3", name = "Mie ayam bakso", category = ComboMenuHelper.CATEGORY_MIE_AYAM, price = 15000L),
+      MenuItem(id = "tmb-17", name = "Mie", category = ComboMenuHelper.CATEGORY_TAMBAHAN, price = 2000L, stock = 4, available = true),
+      MenuItem(id = "tmb-31", name = "Ceker", category = ComboMenuHelper.CATEGORY_TAMBAHAN, price = 3000L, stock = 2, available = true),
+      MenuItem(id = "tmb-bakso", name = "Bakso", category = ComboMenuHelper.CATEGORY_TAMBAHAN, price = 5000L, stock = 5, available = true),
+    )
+
+    val computed = ComboMenuHelper.applyComboStock(menusWithMie).associateBy { it.id }
+    assertEquals(4, computed["mie-1"]?.stock) // follows Mie (4)
+    assertEquals(2, computed["mie-2"]?.stock) // follows min(Mie=4, Ceker=2) = 2
+    assertEquals(4, computed["mie-3"]?.stock) // follows min(Mie=4, Bakso=5) = 4
+
+    val cart = listOf(
+      CartItem(id = "mie-1", name = "Mi ayam biasa", category = ComboMenuHelper.CATEGORY_MIE_AYAM, price = 10000L, qty = 2),
+      CartItem(id = "mie-2", name = "Mie ayam ceker", category = ComboMenuHelper.CATEGORY_MIE_AYAM, price = 12000L, qty = 1),
+      CartItem(id = "mie-3", name = "Mie ayam bakso", category = ComboMenuHelper.CATEGORY_MIE_AYAM, price = 15000L, qty = 1),
+    )
+
+    // Total Mie used = 4 (stock = 4) -> valid
+    val resolvedList = computed.values.toList()
+    assertNull(ComboMenuHelper.validateCartStock(cart, resolvedList))
+
+    // Adding one more Mie ayam bakso exceeds Mie stock
+    val issue = ComboMenuHelper.findBlockingStockIssue(computed["mie-3"]!!, targetQty = 2, cart = cart, allMenus = resolvedList)
+    assertNotNull(issue)
+    assertTrue(issue!!.contains("Mie"))
+
+    val deductions = ComboMenuHelper.computeCheckoutDeductions(cart, resolvedList)
+    assertEquals(4, deductions["tmb-17"])
+    assertEquals(1, deductions["tmb-31"])
+    assertEquals(1, deductions["tmb-bakso"])
+    assertNull(deductions["mie-1"])
+    assertNull(deductions["mie-2"])
+    assertNull(deductions["mie-3"])
+  }
 }

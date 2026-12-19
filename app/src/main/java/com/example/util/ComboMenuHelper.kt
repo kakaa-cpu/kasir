@@ -12,12 +12,18 @@ data class ComboRequirement(
 object ComboMenuHelper {
   const val CATEGORY_EKONOMIS = "Menu Seblak Ekonomis"
   const val CATEGORY_MANTAP = "Menu Seblak Mantap"
+  const val CATEGORY_MIE_AYAM = "Mie Ayam"
   const val CATEGORY_TAMBAHAN = "Menu Seblak Tambahan"
 
   fun isComboCategory(category: String): Boolean {
     val norm = normalizeName(category)
-    return norm == normalizeName(CATEGORY_EKONOMIS) || norm == normalizeName(CATEGORY_MANTAP)
+    return norm == normalizeName(CATEGORY_EKONOMIS) ||
+      norm == normalizeName(CATEGORY_MANTAP) ||
+      norm == normalizeName(CATEGORY_MIE_AYAM)
   }
+
+  fun isMieAyamCategory(category: String): Boolean =
+    normalizeName(category) == normalizeName(CATEGORY_MIE_AYAM)
 
   fun isTambahanCategory(category: String): Boolean =
     normalizeName(category) == normalizeName(CATEGORY_TAMBAHAN)
@@ -28,11 +34,60 @@ object ComboMenuHelper {
       .replace(Regex("\\s+"), " ")
 
   /**
-   * Resolves the required items from "Menu Seblak Tambahan" for a combo item
-   * in "Menu Seblak Ekonomis" or "Menu Seblak Mantap" by splitting its name on "+".
+   * Resolves the required items from "Menu Seblak Tambahan" for combo items in:
+   * - "Menu Seblak Ekonomis" & "Menu Seblak Mantap": split by "+" and match each part.
+   * - "Mie Ayam": base "Mie" component (matching "mie" or "mi") plus any paired toppings
+   *   from "Menu Seblak Tambahan" mentioned in the variant name (e.g. Ceker, Bakso).
    */
   fun resolveComponents(menu: MenuItem, allMenus: List<MenuItem>): List<ComboRequirement> {
     if (!isComboCategory(menu.category)) return emptyList()
+
+    val tambahanItems = allMenus.filter { it.id != menu.id && isTambahanCategory(it.category) }
+    val tambahanByName = tambahanItems.associateBy { normalizeName(it.name) }
+
+    val counts = LinkedHashMap<String, Pair<MenuItem, Int>>()
+    fun addComponent(item: MenuItem) {
+      val existing = counts[item.id]
+      counts[item.id] = if (existing == null) item to 1 else item to (existing.second + 1)
+    }
+
+    if (isMieAyamCategory(menu.category)) {
+      val normName = normalizeName(menu.name)
+      val mieItem = tambahanByName["mie"]
+      val mieAyamPrefix = Regex("^(?:mie|mi)\\s+ayam\\b")
+      val hasMieAyamPrefix = mieAyamPrefix.containsMatchIn(normName)
+
+      // Base noodle component for all Mie Ayam variants
+      if (mieItem != null && (hasMieAyamPrefix || Regex("\\b(?:mie|mi)\\b").containsMatchIn(normName))) {
+        addComponent(mieItem)
+      }
+
+      // Remove the "mie ayam" / "mi ayam" prefix before scanning for toppings to avoid false matches
+      val remainder = if (hasMieAyamPrefix) {
+        normName.replaceFirst(mieAyamPrefix, "").trim()
+      } else {
+        normName
+      }
+
+      if (remainder.isNotEmpty()) {
+        val candidates = tambahanItems
+          .filter { mieItem == null || it.id != mieItem.id }
+          .map { it to normalizeName(it.name) }
+          .filter { (_, name) -> name.isNotEmpty() }
+          .sortedByDescending { (_, name) -> name.length }
+
+        var remainingText = " $remainder "
+        candidates.forEach { (item, compName) ->
+          val pattern = Regex("(?<![a-z0-9])${Regex.escape(compName)}(?![a-z0-9])")
+          val matches = pattern.findAll(remainingText).count()
+          if (matches > 0) {
+            repeat(matches) { addComponent(item) }
+            remainingText = pattern.replace(remainingText, " ")
+          }
+        }
+      }
+      return counts.values.map { (item, qty) -> ComboRequirement(item, qty) }
+    }
 
     val parts = menu.name
       .split("+")
@@ -40,15 +95,9 @@ object ComboMenuHelper {
       .filter { it.isNotEmpty() }
     if (parts.isEmpty()) return emptyList()
 
-    val tambahanByName = allMenus
-      .filter { it.id != menu.id && isTambahanCategory(it.category) }
-      .associateBy { normalizeName(it.name) }
-
-    val counts = LinkedHashMap<String, Pair<MenuItem, Int>>()
     parts.forEach { part ->
       val matched = tambahanByName[part] ?: return@forEach
-      val existing = counts[matched.id]
-      counts[matched.id] = if (existing == null) matched to 1 else matched to (existing.second + 1)
+      addComponent(matched)
     }
     return counts.values.map { (item, qty) -> ComboRequirement(item, qty) }
   }
