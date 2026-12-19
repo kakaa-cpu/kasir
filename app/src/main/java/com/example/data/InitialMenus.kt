@@ -3,6 +3,14 @@ package com.example.data
 import com.example.model.MenuItem
 
 object InitialMenus {
+  val baseComboComponents: List<MenuItem> = listOf(
+    MenuItem(id = "tmb-sayap", name = "Sayap", category = "Menu Seblak Tambahan", price = 6000L),
+    MenuItem(id = "tmb-paha", name = "Paha", category = "Menu Seblak Tambahan", price = 6000L),
+    MenuItem(id = "tmb-tulang", name = "Tulang", category = "Menu Seblak Tambahan", price = 5000L),
+    MenuItem(id = "tmb-cilok", name = "Cilok", category = "Menu Seblak Tambahan", price = 4000L),
+    MenuItem(id = "tmb-bakso", name = "Bakso", category = "Menu Seblak Tambahan", price = 5000L),
+  )
+
   val defaults: List<MenuItem> = listOf(
     MenuItem(id = "eko-1", name = "Sayap + Cilok", category = "Menu Seblak Ekonomis", price = 10000L),
     MenuItem(id = "eko-2", name = "Paha + Cilok", category = "Menu Seblak Ekonomis", price = 10000L),
@@ -34,7 +42,7 @@ object InitialMenus {
     MenuItem(id = "min-4", name = "Pop Ice", category = "Menu Minuman", price = 3000L),
     MenuItem(id = "min-5", name = "Kopi Hitam Kapal Api", category = "Menu Minuman", price = 4000L),
     MenuItem(id = "min-6", name = "Good Day", category = "Menu Minuman", price = 4000L),
-  )
+  ) + baseComboComponents
 
   val defaultCategories: List<String> = listOf(
     "Menu Seblak Ekonomis",

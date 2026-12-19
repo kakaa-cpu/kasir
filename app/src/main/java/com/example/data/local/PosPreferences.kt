@@ -36,6 +36,7 @@ data class PosSettings(
   val lastSyncedAt: Long?,
   val lastSyncError: String?,
   val initialMenusSeeded: Boolean,
+  val comboComponentsSeeded: Boolean,
 )
 
 class PosPreferences(
@@ -60,6 +61,7 @@ class PosPreferences(
     val LAST_SYNCED_AT = longPreferencesKey("last_synced_at")
     val LAST_SYNC_ERROR = stringPreferencesKey("last_sync_error")
     val INITIAL_MENUS_SEEDED = booleanPreferencesKey("initial_menus_seeded")
+    val COMBO_COMPONENTS_SEEDED = booleanPreferencesKey("combo_components_seeded")
   }
 
   val settingsFlow: Flow<PosSettings> =
@@ -78,6 +80,7 @@ class PosPreferences(
         lastSyncedAt = prefs[Keys.LAST_SYNCED_AT],
         lastSyncError = prefs[Keys.LAST_SYNC_ERROR],
         initialMenusSeeded = prefs[Keys.INITIAL_MENUS_SEEDED] ?: false,
+        comboComponentsSeeded = prefs[Keys.COMBO_COMPONENTS_SEEDED] ?: false,
       )
     }
 
@@ -198,5 +201,9 @@ class PosPreferences(
 
   suspend fun setInitialMenusSeeded(seeded: Boolean = true) {
     context.posDataStore.edit { prefs -> prefs[Keys.INITIAL_MENUS_SEEDED] = seeded }
+  }
+
+  suspend fun setComboComponentsSeeded(seeded: Boolean = true) {
+    context.posDataStore.edit { prefs -> prefs[Keys.COMBO_COMPONENTS_SEEDED] = seeded }
   }
 }

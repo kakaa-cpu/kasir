@@ -25,7 +25,7 @@ class PosRepositoryTest {
 
     repo.ensureInitialMenus()
     val menus = repo.menusFlow.first()
-    assertEquals(30, menus.size)
+    assertEquals(35, menus.size)
 
     // Add a menu with finite stock and verify checkout deducts stock
     repo.addMenu("Kerupuk Seblak Spesial", "Menu Seblak Tambahan", price = 3000L, costPrice = 1500L, stock = 5)

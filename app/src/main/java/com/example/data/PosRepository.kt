@@ -26,6 +26,7 @@ import com.example.model.PosTransaction
 import com.example.model.StockSyncSnapshot
 import com.example.model.SyncStatus
 import com.example.model.TransactionItem
+import com.example.util.ComboMenuHelper
 import com.example.util.CurrencyFormatter
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
@@ -103,15 +104,78 @@ class PosRepository(context: Context) {
     }
 
   suspend fun ensureInitialMenus() {
-    val settings = preferences.getSettings()
-    val count = dao.getMenuCount()
-    if (!settings.initialMenusSeeded && count == 0) {
-      val entities = InitialMenus.defaults.mapIndexed { index, item ->
-        MenuEntity.fromDomain(item, sortOrder = index)
+    menuMutex.withLock {
+      val settings = preferences.getSettings()
+      val existingEntities = dao.getAllMenusOnce()
+      if (!settings.initialMenusSeeded && existingEntities.isEmpty()) {
+        val computed = ComboMenuHelper.applyComboStock(InitialMenus.defaults)
+        val entities = computed.mapIndexed { index, item ->
+          MenuEntity.fromDomain(item, sortOrder = index)
+        }
+        dao.upsertMenus(entities)
+        preferences.setInitialMenusSeeded(true)
+        preferences.setComboComponentsSeeded(true)
+        return
       }
-      dao.upsertMenus(entities)
-      preferences.setInitialMenusSeeded(true)
+
+      if (!settings.comboComponentsSeeded && existingEntities.isNotEmpty()) {
+        val existingTambahanNames = existingEntities
+          .filter { ComboMenuHelper.isTambahanCategory(it.category) }
+          .map { ComboMenuHelper.normalizeName(it.name) }
+          .toSet()
+        var nextOrder = (existingEntities.maxOfOrNull { it.sortOrder } ?: -1) + 1
+        val missing = InitialMenus.baseComboComponents.filterNot { base ->
+          ComboMenuHelper.normalizeName(base.name) in existingTambahanNames
+        }.map { item ->
+          MenuEntity.fromDomain(item, sortOrder = nextOrder++)
+        }
+        if (missing.isNotEmpty()) {
+          dao.upsertMenus(missing)
+        }
+        preferences.setComboComponentsSeeded(true)
+      }
+
+      recomputeCombosLocked()
     }
+  }
+
+  private suspend fun recomputeCombosLocked() {
+    val entities = dao.getAllMenusOnce()
+    if (entities.isEmpty()) return
+    val domain = entities.map { it.toDomain() }
+    val recomputed = ComboMenuHelper.applyComboStock(domain)
+    val orderById = entities.associate { it.id to it.sortOrder }
+    val changed = recomputed.mapIndexedNotNull { idx, next ->
+      val prev = domain[idx]
+      if (prev.stock != next.stock || prev.available != next.available) {
+        MenuEntity.fromDomain(next, sortOrder = orderById[next.id] ?: idx)
+      } else {
+        null
+      }
+    }
+    if (changed.isNotEmpty()) {
+      dao.upsertMenus(changed)
+    }
+  }
+
+  private fun preserveMissingBaseComponents(
+    remoteMenus: List<MenuItem>,
+    localMenus: List<MenuItem>,
+    deletedIds: Set<String>,
+  ): List<MenuItem> {
+    val remoteTambahanNames = remoteMenus
+      .filter { ComboMenuHelper.isTambahanCategory(it.category) }
+      .map { ComboMenuHelper.normalizeName(it.name) }
+      .toSet()
+    val remoteIds = remoteMenus.map { it.id }.toSet()
+    val localById = localMenus.associateBy { it.id }
+
+    val additions = InitialMenus.baseComboComponents.mapNotNull { base ->
+      if (base.id in deletedIds || base.id in remoteIds) return@mapNotNull null
+      if (ComboMenuHelper.normalizeName(base.name) in remoteTambahanNames) return@mapNotNull null
+      localById[base.id]
+    }
+    return if (additions.isEmpty()) remoteMenus else remoteMenus + additions
   }
 
   suspend fun recordCheckout(
@@ -167,20 +231,19 @@ class PosRepository(context: Context) {
     dao.insertTransaction(TransactionEntity.fromDomain(tx, moshi))
 
     menuMutex.withLock {
-      val updatedMenus = mutableListOf<MenuEntity>()
-      val stockDeductions = linkedMapOf<String, Int>()
-      val freshMenus = dao.getAllMenusOnce().associateBy { it.id }
-      cartItems.forEach { cartItem ->
-        val menu = freshMenus[cartItem.id] ?: return@forEach
-        val currentStock = menu.stock
-        if (currentStock != null) {
-          val nextStock = (currentStock - cartItem.qty).coerceAtLeast(0)
-          updatedMenus += menu.copy(stock = nextStock, available = nextStock > 0)
-          stockDeductions[cartItem.id] = (stockDeductions[cartItem.id] ?: 0) + cartItem.qty
-        }
+      val freshEntities = dao.getAllMenusOnce()
+      val freshById = freshEntities.associateBy { it.id }
+      val freshDomain = freshEntities.map { it.toDomain() }
+      val stockDeductions = ComboMenuHelper.computeCheckoutDeductions(cartItems, freshDomain)
+      val updatedMenus = stockDeductions.mapNotNull { (menuId, qtyToDeduct) ->
+        val menu = freshById[menuId] ?: return@mapNotNull null
+        val currentStock = menu.stock ?: return@mapNotNull null
+        val nextStock = (currentStock - qtyToDeduct).coerceAtLeast(0)
+        menu.copy(stock = nextStock, available = nextStock > 0)
       }
       if (updatedMenus.isNotEmpty()) {
         dao.upsertMenus(updatedMenus)
+        recomputeCombosLocked()
         stockRevision.incrementAndGet()
         preferences.recordStockDeltas(stockDeductions)
       }
@@ -208,6 +271,7 @@ class PosRepository(context: Context) {
         available = stock?.let { it > 0 } ?: true,
       )
       dao.upsertMenu(MenuEntity.fromDomain(item, sortOrder = nextOrder))
+      recomputeCombosLocked()
       stockRevision.incrementAndGet()
       preferences.markMenuEdited(item.id)
     }
@@ -230,6 +294,7 @@ class PosRepository(context: Context) {
         stock = normalizedStock,
         available = normalizedAvailable,
       )
+      recomputeCombosLocked()
       stockRevision.incrementAndGet()
       preferences.markMenuEdited(id)
     }
@@ -239,6 +304,7 @@ class PosRepository(context: Context) {
     menuMutex.withLock {
       val existing = dao.getAllMenusOnce().find { it.id == id } ?: return
       dao.upsertMenu(existing.copy(price = price.coerceAtLeast(0L)))
+      recomputeCombosLocked()
       stockRevision.incrementAndGet()
       preferences.markMenuEdited(id)
     }
@@ -248,6 +314,7 @@ class PosRepository(context: Context) {
     menuMutex.withLock {
       val existing = dao.getAllMenusOnce().find { it.id == id } ?: return
       dao.upsertMenu(existing.copy(costPrice = costPrice.coerceAtLeast(0L)))
+      recomputeCombosLocked()
       stockRevision.incrementAndGet()
       preferences.markMenuEdited(id)
     }
@@ -258,6 +325,7 @@ class PosRepository(context: Context) {
       val existing = dao.getAllMenusOnce().find { it.id == id } ?: return
       val nextAvailable = if (stock == null) existing.available else stock > 0
       dao.upsertMenu(existing.copy(stock = stock?.coerceAtLeast(0), available = nextAvailable))
+      recomputeCombosLocked()
       stockRevision.incrementAndGet()
       preferences.markMenuEdited(id)
     }
@@ -267,6 +335,7 @@ class PosRepository(context: Context) {
     menuMutex.withLock {
       val existing = dao.getAllMenusOnce().find { it.id == id } ?: return
       dao.upsertMenu(existing.copy(available = !existing.available))
+      recomputeCombosLocked()
       stockRevision.incrementAndGet()
       preferences.markMenuEdited(id)
     }
@@ -275,6 +344,7 @@ class PosRepository(context: Context) {
   suspend fun deleteMenu(id: String) {
     menuMutex.withLock {
       dao.deleteMenuById(id)
+      recomputeCombosLocked()
       stockRevision.incrementAndGet()
       preferences.markMenuDeleted(id)
     }
@@ -404,7 +474,9 @@ class PosRepository(context: Context) {
         when (val res = appsScriptClient.fetchMenuStocks(settings.webAppUrl, settings.spreadsheetId)) {
           is RemoteMenuFetchResult.Success -> {
             _menuPullNeedsSetup.value = false
-            val remoteMenus = res.menus
+            val remoteMenus = ComboMenuHelper.applyComboStock(
+              preserveMissingBaseComponents(res.menus, localMenus, settings.deletedMenuIds)
+            )
             if (remoteMenus.isNotEmpty() && remoteMenus != localMenus) {
               menuMutex.withLock {
                 val freshSettings = preferences.getSettings()
@@ -428,14 +500,18 @@ class PosRepository(context: Context) {
           runCatching {
             val bearer = "Bearer ${auth.accessToken}"
             val response = sheetsApi.getValues(bearer, settings.spreadsheetId, "$TAB_STOK_MENU!A2:H")
-            val parsed = parseSheetValueRows(response.values.orEmpty())
-            if (parsed.isNotEmpty()) {
-              val domainRemote = parsed.map { it.toDomain() }
-              if (domainRemote != localMenus) {
+            val parsedDomain = parseSheetValueRows(response.values.orEmpty()).map { it.toDomain() }
+            if (parsedDomain.isNotEmpty()) {
+              val resolved = ComboMenuHelper.applyComboStock(
+                preserveMissingBaseComponents(parsedDomain, localMenus, settings.deletedMenuIds)
+              )
+              if (resolved != localMenus) {
                 menuMutex.withLock {
                   val freshSettings = preferences.getSettings()
                   if (stockRevision.get() == revisionBeforeFetch && !hasPendingMenuChanges(freshSettings)) {
-                    dao.replaceAllMenus(parsed)
+                    dao.replaceAllMenus(
+                      resolved.mapIndexed { idx, m -> MenuEntity.fromDomain(m, sortOrder = idx) }
+                    )
                   }
                 }
               }
@@ -495,7 +571,9 @@ class PosRepository(context: Context) {
         when (fetchResult) {
           is RemoteMenuFetchResult.Success -> {
             _menuPullNeedsSetup.value = false
-            val remoteMenus = fetchResult.menus
+            val remoteMenus = ComboMenuHelper.applyComboStock(
+              preserveMissingBaseComponents(fetchResult.menus, localMenus, latestSettings.deletedMenuIds)
+            )
             if (remoteMenus.isNotEmpty()) {
               if (!hasPendingMenu) {
                 // Manual "Sinkronkan" with no local menu edits: adopt remote Sheet menu updates
@@ -616,7 +694,9 @@ class PosRepository(context: Context) {
         merged += local
       }
     }
-    return merged
+    return ComboMenuHelper.applyComboStock(
+      preserveMissingBaseComponents(merged, localMenus, deletedIds)
+    )
   }
 
   private suspend fun syncViaSheetsApi(
@@ -725,10 +805,13 @@ class PosRepository(context: Context) {
         val remoteRows = runCatching {
           sheetsApi.getValues(bearer, spreadsheetId, "$TAB_STOK_MENU!A2:H").values.orEmpty()
         }.getOrDefault(emptyList())
-        val remoteMenus = parseSheetValueRows(remoteRows).map { it.toDomain() }
+        val rawRemote = parseSheetValueRows(remoteRows).map { it.toDomain() }
+        val remoteMenus = ComboMenuHelper.applyComboStock(
+          preserveMissingBaseComponents(rawRemote, localMenus, latestSettings.deletedMenuIds)
+        )
 
         val shouldPush = when {
-          remoteMenus.isEmpty() -> true
+          rawRemote.isEmpty() -> true
           !hasPendingMenu -> {
             if (remoteMenus != localMenus) {
               menuMutex.withLock {
@@ -845,8 +928,8 @@ class PosRepository(context: Context) {
               } else {
                 menuMutex.withLock {
                   val latest = preferences.getSettings()
+                  val localMenus = dao.getAllMenusOnce().map { it.toDomain() }
                   val merged = if (hasPendingMenuChanges(latest)) {
-                    val localMenus = dao.getAllMenusOnce().map { it.toDomain() }
                     mergeRemoteAndLocalMenus(
                       remoteMenus = remoteMenus,
                       localMenus = localMenus,
@@ -855,7 +938,9 @@ class PosRepository(context: Context) {
                       stockDeltas = latest.stockDeltas,
                     )
                   } else {
-                    remoteMenus
+                    ComboMenuHelper.applyComboStock(
+                      preserveMissingBaseComponents(remoteMenus, localMenus, latest.deletedMenuIds)
+                    )
                   }
                   dao.replaceAllMenus(
                     merged.mapIndexed { idx, m -> MenuEntity.fromDomain(m, sortOrder = idx) }
@@ -909,7 +994,16 @@ class PosRepository(context: Context) {
         }
 
         menuMutex.withLock {
-          dao.replaceAllMenus(parsed)
+          val localMenus = dao.getAllMenusOnce().map { it.toDomain() }
+          val latest = preferences.getSettings()
+          val resolved = ComboMenuHelper.applyComboStock(
+            preserveMissingBaseComponents(
+              parsed.map { it.toDomain() },
+              localMenus,
+              latest.deletedMenuIds,
+            )
+          ).mapIndexed { idx, m -> MenuEntity.fromDomain(m, sortOrder = idx) }
+          dao.replaceAllMenus(resolved)
           stockRevision.incrementAndGet()
           preferences.clearPendingMenuSync()
         }
@@ -1041,7 +1135,8 @@ class PosRepository(context: Context) {
     return runCatching {
       val adapter = moshi.adapter(PosBackupPayload::class.java)
       val payload = adapter.fromJson(json) ?: error("Format file backup tidak valid.")
-      val menuEntities = payload.menus.mapIndexed { idx, m -> MenuEntity.fromDomain(m, sortOrder = idx) }
+      val resolvedMenus = ComboMenuHelper.applyComboStock(payload.menus)
+      val menuEntities = resolvedMenus.mapIndexed { idx, m -> MenuEntity.fromDomain(m, sortOrder = idx) }
       val txEntities = payload.transactions.map { tx -> TransactionEntity.fromDomain(tx, moshi) }
       menuMutex.withLock {
         dao.replaceAllMenus(menuEntities)

@@ -64,6 +64,7 @@ import com.example.ui.theme.ChiliPrimary
 import com.example.ui.theme.EmeraldContainer
 import com.example.ui.theme.EmeraldSuccess
 import com.example.ui.theme.OnEmeraldContainer
+import com.example.util.ComboMenuHelper
 import com.example.util.CurrencyFormatter
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -104,6 +105,7 @@ fun MenuManageScreen(
   editingMenu?.let { menu ->
     EditMenuValuesDialog(
       menu = menu,
+      allMenus = state.menus,
       onSave = { price, cost, stock, available ->
         onUpdateMenuDetails(menu.id, price, cost, stock, available)
         editingMenu = null
@@ -443,6 +445,7 @@ fun MenuManageScreen(
     items(displayedMenus, key = { it.id }) { menu ->
       ManageMenuRow(
         menu = menu,
+        allMenus = state.menus,
         onEditClick = { editingMenu = menu },
         onToggleAvailable = { onToggleAvailable(menu.id) },
         onDeleteClick = { deletingMenu = menu },
@@ -454,10 +457,15 @@ fun MenuManageScreen(
 @Composable
 private fun ManageMenuRow(
   menu: MenuItem,
+  allMenus: List<MenuItem>,
   onEditClick: () -> Unit,
   onToggleAvailable: () -> Unit,
   onDeleteClick: () -> Unit,
 ) {
+  val componentsSummary = remember(menu, allMenus) {
+    ComboMenuHelper.formatComponentsSummary(menu, allMenus)
+  }
+
   Surface(
     shape = MaterialTheme.shapes.medium,
     color = MaterialTheme.colorScheme.surface,
@@ -485,6 +493,13 @@ private fun ManageMenuRow(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
+          if (componentsSummary != null) {
+            Text(
+              text = "Gabungan: $componentsSummary",
+              style = MaterialTheme.typography.labelSmall,
+              color = ChiliDark,
+            )
+          }
         }
 
         IconButton(onClick = onEditClick) {
@@ -569,9 +584,15 @@ private fun ManageMenuRow(
 @Composable
 private fun EditMenuValuesDialog(
   menu: MenuItem,
+  allMenus: List<MenuItem>,
   onSave: (price: String, cost: String, stock: String, available: Boolean) -> Unit,
   onDismiss: () -> Unit,
 ) {
+  val componentsSummary = remember(menu, allMenus) {
+    ComboMenuHelper.formatComponentsSummary(menu, allMenus)
+  }
+  val isDerivedCombo = componentsSummary != null
+
   var price by remember(menu.id) { mutableStateOf(menu.price.toString()) }
   var cost by remember(menu.id) { mutableStateOf(menu.costPrice.toString()) }
   var stock by remember(menu.id) { mutableStateOf(menu.stock?.toString() ?: "") }
@@ -586,6 +607,30 @@ private fun EditMenuValuesDialog(
         modifier = Modifier.verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
+        if (componentsSummary != null) {
+          Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = MaterialTheme.colorScheme.secondaryContainer,
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Column(
+              modifier = Modifier.padding(10.dp),
+              verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+              Text(
+                text = "Stok otomatis mengikuti yang paling sedikit",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+              )
+              Text(
+                text = "Komponen Menu Tambahan: $componentsSummary",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+              )
+            }
+          }
+        }
         OutlinedTextField(
           value = price,
           onValueChange = {
@@ -622,7 +667,13 @@ private fun EditMenuValuesDialog(
             val parsed = filtered.toIntOrNull()
             available = if (parsed != null) parsed > 0 else true
           },
-          label = { Text("Stok (kosongkan = tak terbatas)") },
+          enabled = !isDerivedCombo,
+          label = {
+            Text(
+              if (isDerivedCombo) "Stok (otomatis dari Menu Tambahan)"
+              else "Stok (kosongkan = tak terbatas)"
+            )
+          },
           placeholder = { Text("∞") },
           keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
           singleLine = true,
@@ -642,13 +693,18 @@ private fun EditMenuValuesDialog(
               fontWeight = FontWeight.SemiBold,
             )
             Text(
-              text = "Nonaktifkan jika menu sedang kosong",
+              text = if (isDerivedCombo) {
+                "Diatur lewat stok komponen di Menu Seblak Tambahan"
+              } else {
+                "Nonaktifkan jika menu sedang kosong"
+              },
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
           }
           Switch(
             checked = available,
+            enabled = !isDerivedCombo,
             onCheckedChange = { available = it },
           )
         }

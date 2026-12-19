@@ -16,6 +16,7 @@ import com.example.model.PaymentMethod
 import com.example.model.PosTransaction
 import com.example.model.SpiceLevel
 import com.example.model.SyncStatus
+import com.example.util.ComboMenuHelper
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -84,11 +85,7 @@ data class PosUiState(
   val canCheckout: Boolean
     get() {
       if (cart.isEmpty()) return false
-      val stockValid = cart.all { item ->
-        val menu = menus.find { it.id == item.id }
-        menu != null && menu.available && (menu.stock == null || menu.stock >= item.qty)
-      }
-      if (!stockValid) return false
+      if (ComboMenuHelper.validateCartStock(cart, menus) != null) return false
       if (paymentMethod == PaymentMethod.QRIS) return true
       val cash = cashReceived ?: return cartTotal == 0L
       return cash >= cartTotal && cash >= 0L
@@ -267,12 +264,13 @@ class PosViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun addToCart(menu: MenuItem) {
-    if (!menu.available) return
+    val allMenus = uiState.value.menus
     val currentCart = _draft.value.cart
     val existing = currentCart.find { it.id == menu.id }
     val nextQty = (existing?.qty ?: 0) + 1
-    if (menu.stock != null && nextQty > menu.stock) {
-      emitToast("Stok ${menu.name} tersisa ${menu.stock}.")
+    val blocking = ComboMenuHelper.findBlockingStockIssue(menu, nextQty, currentCart, allMenus)
+    if (blocking != null) {
+      emitToast(blocking)
       return
     }
     _draft.update { state ->
@@ -295,13 +293,17 @@ class PosViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun changeCartQty(id: String, delta: Int) {
-    val menu = uiState.value.menus.find { it.id == id }
+    val allMenus = uiState.value.menus
+    val menu = allMenus.find { it.id == id }
     _draft.update { state ->
       val item = state.cart.find { it.id == id } ?: return@update state
       val targetQty = item.qty + delta
-      if (delta > 0 && menu?.stock != null && targetQty > menu.stock) {
-        emitToast("Stok ${item.name} hanya tersisa ${menu.stock}.")
-        return@update state
+      if (delta > 0 && menu != null) {
+        val blocking = ComboMenuHelper.findBlockingStockIssue(menu, targetQty, state.cart, allMenus)
+        if (blocking != null) {
+          emitToast(blocking)
+          return@update state
+        }
       }
       val updated =
         if (targetQty <= 0) state.cart.filterNot { it.id == id }
@@ -366,12 +368,10 @@ class PosViewModel(application: Application) : AndroidViewModel(application) {
   fun processCheckout() {
     val state = uiState.value
     if (state.cart.isEmpty()) return
-    for (item in state.cart) {
-      val live = state.menus.find { it.id == item.id }
-      if (live == null || !live.available || (live.stock != null && live.stock < item.qty)) {
-        emitToast("Stok ${item.name} tidak mencukupi.")
-        return
-      }
+    val blocking = ComboMenuHelper.validateCartStock(state.cart, state.menus)
+    if (blocking != null) {
+      emitToast(blocking)
+      return
     }
     val total = state.cartTotal
     val cashReceived =
@@ -531,6 +531,15 @@ class PosViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun toggleMenuAvailable(id: String) {
+    val allMenus = uiState.value.menus
+    val target = allMenus.find { it.id == id }
+    if (target != null) {
+      val summary = ComboMenuHelper.formatComponentsSummary(target, allMenus)
+      if (summary != null) {
+        emitToast("Status ${target.name} otomatis mengikuti stok Menu Seblak Tambahan: $summary")
+        return
+      }
+    }
     viewModelScope.launch {
       repository.toggleMenuAvailable(id)
       repository.syncNow(manual = false)
